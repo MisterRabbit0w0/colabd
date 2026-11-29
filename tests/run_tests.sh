@@ -11,11 +11,11 @@ set -euo pipefail
 ROOT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-echo "[1/9] Checking Bash syntax and Python bytecode compilation..."
+echo "[1/10] Checking Bash syntax and Python bytecode compilation..."
 bash -n bin/colabd lib/*.sh scripts/*.sh tests/*.sh
 python3 -m py_compile lib/*.py
 
-echo "[2/9] Testing CLI subcommands (--version, --help, models) and local installer..."
+echo "[2/10] Testing CLI subcommands (--version, --help, models) and local installer..."
 SANDBOX="$(mktemp -d "${ROOT_DIR}/.test_sandbox.XXXXXX")"
 trap 'rm -rf "$SANDBOX"' EXIT
 
@@ -30,8 +30,10 @@ COLABD_HOME="${SANDBOX}/share/colabd" COLABD_RUNTIME_DIR="${SANDBOX}/inst_rt" CO
   COLABD_SKIP_VENV_SETUP=1 bash "${ROOT_DIR}/scripts/install.sh" >/dev/null
 [[ -L "${SANDBOX}/bin/colabd" ]] || { echo "Symlink not created by install.sh" >&2; exit 1; }
 [[ -f "${SANDBOX}/share/colabd/lib/env.sh" ]] || { echo "env.sh not installed" >&2; exit 1; }
+[[ -f "${SANDBOX}/share/colabd/lib/update.sh" ]] || { echo "update.sh not installed" >&2; exit 1; }
 [[ -f "${SANDBOX}/share/colabd/lib/account_store.py" ]] || { echo "account_store.py not installed" >&2; exit 1; }
 [[ -f "${SANDBOX}/share/colabd/lib/model_registry.py" ]] || { echo "model_registry.py not installed" >&2; exit 1; }
+[[ -f "${SANDBOX}/share/colabd/.colabd-install-meta" ]] || { echo ".colabd-install-meta not created by install.sh" >&2; exit 1; }
 [[ ! -d "${SANDBOX}/share/colabd/lib/__pycache__" ]] || { echo "install.sh must strip __pycache__ from installed lib/" >&2; exit 1; }
 [[ "$(XDG_CONFIG_HOME="${SANDBOX}/fresh_cfg" "${SANDBOX}/bin/colabd" version)" == "colabd 0.1.0" ]] || { echo "Installed binary failed" >&2; exit 1; }
 
@@ -62,7 +64,7 @@ if grep -q 'rt-purge' "${SANDBOX}/purge_kr.json"; then
   exit 1
 fi
 
-echo "[3/9] Testing direct-to-target storage, multi-threaded Range HF download, Drive API streaming, FUSE backpressure, and mmap patching..."
+echo "[3/10] Testing direct-to-target storage, multi-threaded Range HF download, Drive API streaming, FUSE backpressure, and mmap patching..."
 mkdir -p "${SANDBOX}/tmp" "${SANDBOX}/cfg" "${SANDBOX}/work/maya-models" \
   "${SANDBOX}/drive/maya-models/DeepSeek-V4.1-Flash-1017-abliterated-GGUF/Mix-128G"
 
@@ -427,7 +429,7 @@ finally:
 PYTEST
 python3 "${ROOT_DIR}/tests/test_vm_auth.py" >/dev/null
 
-echo "[4/9] Testing account_store.py identity deduplication, scope parser, 0600 perms, and revocation..."
+echo "[4/10] Testing account_store.py identity deduplication, scope parser, 0600 perms, and revocation..."
 python3 - "$ROOT_DIR" "$SANDBOX" <<'PYSTORE'
 import json
 import os
@@ -546,7 +548,7 @@ assert "REVOKE token=rt-a" in revoke_log.read_text()
 assert run_store("exists", str(accts), "alice@example.com", check=False).returncode != 0
 PYSTORE
 
-echo "[5/9] Testing identity-based CRUD, deduplication, cross-account release, and fail-closed delete gate..."
+echo "[5/10] Testing identity-based CRUD, deduplication, cross-account release, and fail-closed delete gate..."
 MULTI_BOX="${SANDBOX}/multi"
 mkdir -p "${MULTI_BOX}/mockbin" "${MULTI_BOX}/cfg" "${MULTI_BOX}/colab_cli" "${MULTI_BOX}/gcloud_cfg"
 
@@ -1027,7 +1029,7 @@ fi
 run_colabd auth remove adc:gcp3@corp.example.com --release --force >/dev/null
 [[ ! -d "$GCP3_DIR" ]] || { echo "--force did not remove invalid gcp3 dir!" >&2; exit 1; }
 
-echo "[6/9] Testing missing scope detection, login rejection, auth refresh repair, and running-daemon delete block..."
+echo "[6/10] Testing missing scope detection, login rejection, auth refresh repair, and running-daemon delete block..."
 # 6a. Login with missing `colaboratory` scope MUST pass OAUTHLIB_RELAX_TOKEN_SCOPE=1,
 #     reach colabd's own scope check, be rejected, and NOT be saved
 echo "noscope@example.com" > "$MOCK_NEXT_LOGIN_FILE"
@@ -1392,7 +1394,7 @@ leftover = {k: v for k, v in srv.items() if v}
 assert not leftover, f"Leaked server sessions remained: {leftover}"
 PYCHK
 
-echo "[7/9] Testing interactive TUI settings and exit auto-stop..."
+echo "[7/10] Testing interactive TUI settings and exit auto-stop..."
 REPAIR_DIR="$(python3 "${ROOT_DIR}/lib/account_store.py" path "${XDG_CONFIG_HOME}/colabd/accounts" "repair@example.com")"
 PATH="${MULTI_BOX}/mockbin:$PATH" colab --config "${REPAIR_DIR}/sessions.json" --auth oauth2 new -s colabd-llm --gpu G4 >/dev/null
 printf '5\n4\n12\n2\n0\n0\n' | run_colabd >/dev/null 2>&1
@@ -1400,7 +1402,7 @@ grep -q '^HF_DOWNLOAD_CONCURRENCY=12$' "${XDG_CONFIG_HOME}/colabd/config.env"
 grep -q '^DRIVE_WRITE_MODE=api_stream$' "${XDG_CONFIG_HOME}/colabd/config.env"
 grep -q 'STOPPED ident=repair@example.com mode=oauth2 session=colabd-llm ep=m-repair-colabd-llm' "$MOCK_CALL_LOG"
 
-echo "[8/9] Testing colabd managed isolated uv venv runtime (works with zero external colab on PATH)..."
+echo "[8/10] Testing colabd managed isolated uv venv runtime (works with zero external colab on PATH)..."
 ENV_BOX="${SANDBOX}/uv_env"
 mkdir -p "${ENV_BOX}/home" "${ENV_BOX}/uvbin" "${ENV_BOX}/cfg" "${ENV_BOX}/colab_cli"
 REAL_PY3="$(python3 -c 'import sys; print(sys.executable)')"
@@ -1518,7 +1520,7 @@ if run_isolated_colabd doctor >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "[9/9] Testing multi-engine registry (Strata + Project Maya), Free T4 CLI switching, driver floor, health JSON, and ablation patching..."
+echo "[9/10] Testing multi-engine registry (Strata + Project Maya), Free T4 CLI switching, driver floor, health JSON, and ablation patching..."
 ENG_BOX="${SANDBOX}/multi_engine"
 mkdir -p "${ENG_BOX}/cfg/colabd" "${ENG_BOX}/tmp" "${ENG_BOX}/work/maya-models" \
   "${ENG_BOX}/drive/maya-models/Inkling-2-Mini-Abliterated-Strata"
@@ -1872,5 +1874,203 @@ assert "--kv" in kv_strata_launch and kv_strata_launch[kv_strata_launch.index("-
 kv_strata_src = ns_kv["build_strata_source_setup_cmd"](pathlib.Path("/content/Strata/setup.sh"), {"family": "inkling-2-mini", "model": "SQ-10"}, models_dir / "strata-data", local_strata)
 assert "--kv" in kv_strata_src and kv_strata_src[kv_strata_src.index("--kv") + 1] == "fp8_e4m3"
 PYMULTI
+
+echo "[10/10] Testing panel & CLI self-update (Git full/shallow, copy install, dirty/diverged guards, rollback, and TUI flow)..."
+UPD_BOX="${SANDBOX}/self_update"
+mkdir -p "${UPD_BOX}/seed" "${UPD_BOX}/fresh_cfg"
+git init --bare "${UPD_BOX}/remote.git" >/dev/null 2>&1
+git -C "${UPD_BOX}/remote.git" symbolic-ref HEAD refs/heads/main
+
+# Seed initial commit (v0.1.0) into local bare remote
+cp -R "${ROOT_DIR}/bin" "${ROOT_DIR}/lib" "${ROOT_DIR}/scripts" "${UPD_BOX}/seed/"
+find "${UPD_BOX}/seed/lib" -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
+find "${UPD_BOX}/seed/lib" -type f -name '*.pyc' -exec rm -f {} + 2>/dev/null || true
+git -C "${UPD_BOX}/seed" init >/dev/null 2>&1
+git -C "${UPD_BOX}/seed" checkout -b main >/dev/null 2>&1
+git -C "${UPD_BOX}/seed" config user.email "test@example.com"
+git -C "${UPD_BOX}/seed" config user.name "Test Runner"
+git -C "${UPD_BOX}/seed" add bin lib scripts
+git -C "${UPD_BOX}/seed" commit -m "chore: initial snapshot v0.1.0" >/dev/null 2>&1
+git -C "${UPD_BOX}/seed" remote add origin "file://${UPD_BOX}/remote.git"
+git -C "${UPD_BOX}/seed" push -u origin main >/dev/null 2>&1
+
+# Create client installations at commit #1 BEFORE pushing newer commits:
+# 1) full git clone, 2) shallow git clone (--depth 1), 3) dirty clone, 4) diverged clone, 5) TUI clone, 6) local-copy install
+git clone --quiet "file://${UPD_BOX}/remote.git" "${UPD_BOX}/git_full"
+git clone --quiet --depth 1 "file://${UPD_BOX}/remote.git" "${UPD_BOX}/git_shallow"
+[[ -f "${UPD_BOX}/git_shallow/.git/shallow" ]] || { echo "Expected shallow clone marker" >&2; exit 1; }
+git clone --quiet "file://${UPD_BOX}/remote.git" "${UPD_BOX}/git_dirty"
+git clone --quiet "file://${UPD_BOX}/remote.git" "${UPD_BOX}/git_div"
+git clone --quiet "file://${UPD_BOX}/remote.git" "${UPD_BOX}/git_tui"
+
+COLABD_HOME="${UPD_BOX}/copy_app" COLABD_RUNTIME_DIR="${UPD_BOX}/copy_rt" COLABD_BIN_DIR="${UPD_BOX}/copy_bin" \
+  COLABD_REPO_URL="file://${UPD_BOX}/remote.git" COLABD_SKIP_VENV_SETUP=1 \
+  bash "${UPD_BOX}/git_full/scripts/install.sh" >/dev/null
+[[ ! -e "${UPD_BOX}/copy_app/.git" && -f "${UPD_BOX}/copy_app/.colabd-install-meta" ]] || {
+  echo "Expected non-git copy install with .colabd-install-meta" >&2
+  exit 1
+}
+
+# 10a. Up-to-date check must succeed and NOT create config.env
+CHK_UP_FULL="$(XDG_CONFIG_HOME="${UPD_BOX}/fresh_cfg" NO_COLOR=1 "${UPD_BOX}/git_full/bin/colabd" update --check)"
+printf '%s\n' "$CHK_UP_FULL" | grep -q '已是最新'
+[[ ! -e "${UPD_BOX}/fresh_cfg/colabd/config.env" ]] || { echo "colabd update --check must not create config.env" >&2; exit 1; }
+
+CHK_UP_COPY="$(XDG_CONFIG_HOME="${UPD_BOX}/fresh_cfg" NO_COLOR=1 "${UPD_BOX}/copy_bin/colabd" update --check)"
+printf '%s\n' "$CHK_UP_COPY" | grep -q '已是最新'
+
+# Reject option-injection attempts on --branch / --repo
+if XDG_CONFIG_HOME="${UPD_BOX}/fresh_cfg" "${UPD_BOX}/git_full/bin/colabd" update --check --branch -evil >/dev/null 2>&1; then
+  echo "Expected --branch -evil to be rejected" >&2
+  exit 1
+fi
+if XDG_CONFIG_HOME="${UPD_BOX}/fresh_cfg" "${UPD_BOX}/git_full/bin/colabd" update --check --repo --upload-pack=evil >/dev/null 2>&1; then
+  echo "Expected --repo --upload-pack=evil to be rejected" >&2
+  exit 1
+fi
+
+# Push 2 new commits to remote main (v0.2.0 -> v0.2.1) and a broken-syntax branch
+python3 - "${UPD_BOX}/seed/lib/core.sh" "0.2.0" <<'PYBUMP'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+p.write_text(p.read_text().replace('COLABD_VERSION="0.1.0"', f'COLABD_VERSION="{sys.argv[2]}"', 1))
+PYBUMP
+git -C "${UPD_BOX}/seed" commit -am "feat: bump to 0.2.0" >/dev/null 2>&1
+
+python3 - "${UPD_BOX}/seed/lib/core.sh" "0.2.1" <<'PYBUMP2'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+p.write_text(p.read_text().replace('COLABD_VERSION="0.2.0"', f'COLABD_VERSION="{sys.argv[2]}"', 1))
+PYBUMP2
+git -C "${UPD_BOX}/seed" commit -am "fix: release 0.2.1" >/dev/null 2>&1
+git -C "${UPD_BOX}/seed" push origin main >/dev/null 2>&1
+LATEST_SHA="$(git -C "${UPD_BOX}/seed" rev-parse HEAD)"
+
+git -C "${UPD_BOX}/seed" checkout -b broken-syntax >/dev/null 2>&1
+printf '\nif then fi ( broken\n' >> "${UPD_BOX}/seed/lib/core.sh"
+git -C "${UPD_BOX}/seed" commit -am "chore: intentionally broken syntax" >/dev/null 2>&1
+git -C "${UPD_BOX}/seed" push origin broken-syntax >/dev/null 2>&1
+git -C "${UPD_BOX}/seed" checkout main >/dev/null 2>&1
+
+# 10b. Full git clone detects 2 commits behind, updates cleanly, and preserves no-config behavior
+CHK_BEHIND="$(XDG_CONFIG_HOME="${UPD_BOX}/fresh_cfg" NO_COLOR=1 "${UPD_BOX}/git_full/bin/colabd" update --check)"
+printf '%s\n' "$CHK_BEHIND" | grep -q '远端领先 2 个提交'
+printf '%s\n' "$CHK_BEHIND" | grep -q '0.2.1'
+printf '%s\n' "$CHK_BEHIND" | grep -q 'fix: release 0.2.1'
+
+XDG_CONFIG_HOME="${UPD_BOX}/fresh_cfg" NO_COLOR=1 "${UPD_BOX}/git_full/bin/colabd" update >/dev/null
+[[ "$(XDG_CONFIG_HOME="${UPD_BOX}/fresh_cfg" "${UPD_BOX}/git_full/bin/colabd" --version)" == "colabd 0.2.1" ]] || {
+  echo "Full git update did not bump version to 0.2.1" >&2
+  exit 1
+}
+[[ ! -e "${UPD_BOX}/fresh_cfg/colabd/config.env" ]] || { echo "colabd update must not create config.env" >&2; exit 1; }
+
+# Verify broken-syntax branch fails validation and rolls back git_full cleanly
+if XDG_CONFIG_HOME="${UPD_BOX}/fresh_cfg" "${UPD_BOX}/git_full/bin/colabd" update --branch broken-syntax >/dev/null 2>&1; then
+  echo "Expected broken-syntax update to fail validation" >&2
+  exit 1
+fi
+[[ "$(git -C "${UPD_BOX}/git_full" rev-parse HEAD)" == "$LATEST_SHA" ]] || {
+  echo "git_full did not roll back after failed syntax check!" >&2
+  exit 1
+}
+[[ "$(XDG_CONFIG_HOME="${UPD_BOX}/fresh_cfg" "${UPD_BOX}/git_full/bin/colabd" --version)" == "colabd 0.2.1" ]]
+
+# 10c. Shallow git clone (--depth 1) unshallows/fetches and fast-forwards across 2 commits cleanly
+CHK_SHALLOW="$(XDG_CONFIG_HOME="${UPD_BOX}/fresh_cfg" NO_COLOR=1 "${UPD_BOX}/git_shallow/bin/colabd" update --check)"
+printf '%s\n' "$CHK_SHALLOW" | grep -q '远端领先 2 个提交'
+XDG_CONFIG_HOME="${UPD_BOX}/fresh_cfg" NO_COLOR=1 "${UPD_BOX}/git_shallow/bin/colabd" update >/dev/null
+[[ "$(XDG_CONFIG_HOME="${UPD_BOX}/fresh_cfg" "${UPD_BOX}/git_shallow/bin/colabd" --version)" == "colabd 0.2.1" ]] || {
+  echo "Shallow git clone failed to update to 0.2.1" >&2
+  exit 1
+}
+
+# 10d. Dirty working tree & diverged branch guards refuse destructive updates
+printf '\n# LOCAL_DIRTY_EDIT\n' >> "${UPD_BOX}/git_dirty/lib/core.sh"
+if XDG_CONFIG_HOME="${UPD_BOX}/fresh_cfg" "${UPD_BOX}/git_dirty/bin/colabd" update >/dev/null 2>&1; then
+  echo "Expected dirty git working tree to block auto-update" >&2
+  exit 1
+fi
+grep -q '# LOCAL_DIRTY_EDIT' "${UPD_BOX}/git_dirty/lib/core.sh"
+
+git -C "${UPD_BOX}/git_div" config user.email "dev@example.com"
+git -C "${UPD_BOX}/git_div" config user.name "Local Dev"
+printf '\n# LOCAL_DIVERGED_COMMIT\n' >> "${UPD_BOX}/git_div/lib/core.sh"
+git -C "${UPD_BOX}/git_div" commit -am "feat: local diverged work" >/dev/null 2>&1
+CHK_DIV="$(XDG_CONFIG_HOME="${UPD_BOX}/fresh_cfg" NO_COLOR=1 "${UPD_BOX}/git_div/bin/colabd" update --check)"
+printf '%s\n' "$CHK_DIV" | grep -q '分支已分叉'
+if XDG_CONFIG_HOME="${UPD_BOX}/fresh_cfg" "${UPD_BOX}/git_div/bin/colabd" update >/dev/null 2>&1; then
+  echo "Expected diverged git branch to block auto-update" >&2
+  exit 1
+fi
+grep -q '# LOCAL_DIVERGED_COMMIT' "${UPD_BOX}/git_div/lib/core.sh"
+
+# 10e. Non-git copy install: broken branch rejected without touching live tree, valid update swaps atomically & preserves config/venv
+mkdir -p "${UPD_BOX}/copy_cfg/colabd" "${UPD_BOX}/copy_rt/venv"
+printf 'SESSION_NAME=keep-me\n' > "${UPD_BOX}/copy_cfg/colabd/config.env"
+touch "${UPD_BOX}/copy_rt/venv/.preserve_marker"
+
+if XDG_CONFIG_HOME="${UPD_BOX}/copy_cfg" COLABD_RUNTIME_DIR="${UPD_BOX}/copy_rt" \
+  "${UPD_BOX}/copy_bin/colabd" update --branch broken-syntax >/dev/null 2>&1; then
+  echo "Expected copy-mode broken-syntax update to fail validation" >&2
+  exit 1
+fi
+[[ "$(XDG_CONFIG_HOME="${UPD_BOX}/copy_cfg" "${UPD_BOX}/copy_bin/colabd" --version)" == "colabd 0.1.0" ]]
+
+XDG_CONFIG_HOME="${UPD_BOX}/copy_cfg" COLABD_RUNTIME_DIR="${UPD_BOX}/copy_rt" NO_COLOR=1 \
+  "${UPD_BOX}/copy_bin/colabd" update >/dev/null
+[[ "$(XDG_CONFIG_HOME="${UPD_BOX}/copy_cfg" "${UPD_BOX}/copy_bin/colabd" --version)" == "colabd 0.2.1" ]] || {
+  echo "Copy-mode update did not bump version to 0.2.1" >&2
+  exit 1
+}
+grep -q '^SESSION_NAME=keep-me$' "${UPD_BOX}/copy_cfg/colabd/config.env"
+[[ -f "${UPD_BOX}/copy_rt/venv/.preserve_marker" ]]
+grep -q "^INSTALL_COMMIT=${LATEST_SHA}$" "${UPD_BOX}/copy_app/.colabd-install-meta"
+[[ ! -d "${UPD_BOX}/copy_app/lib/__pycache__" ]]
+CHK_COPY_AFTER="$(XDG_CONFIG_HOME="${UPD_BOX}/copy_cfg" NO_COLOR=1 "${UPD_BOX}/copy_bin/colabd" update --check)"
+printf '%s\n' "$CHK_COPY_AFTER" | grep -q '已是最新'
+
+# Legacy copy installation without .colabd-install-meta still checks & updates cleanly
+rm -f "${UPD_BOX}/copy_app/.colabd-install-meta"
+CHK_LEGACY_COPY="$(XDG_CONFIG_HOME="${UPD_BOX}/copy_cfg" NO_COLOR=1 COLABD_REPO_URL="file://${UPD_BOX}/remote.git" \
+  "${UPD_BOX}/copy_bin/colabd" update --check)"
+printf '%s\n' "$CHK_LEGACY_COPY" | grep -q '无提交记录'
+XDG_CONFIG_HOME="${UPD_BOX}/copy_cfg" NO_COLOR=1 COLABD_REPO_URL="file://${UPD_BOX}/remote.git" \
+  "${UPD_BOX}/copy_bin/colabd" update >/dev/null
+grep -q "^INSTALL_COMMIT=${LATEST_SHA}$" "${UPD_BOX}/copy_app/.colabd-install-meta"
+
+# 10f. Interactive TUI panel update center (menu [8] -> [2] -> confirm -> decline hot reload -> exit) & reload guard
+TUI_UPD_OUT="$(printf '8\n2\nY\nn\n\n0\n0\n' | \
+  XDG_CONFIG_HOME="${UPD_BOX}/tui_cfg" COLABD_RUNTIME_DIR="${UPD_BOX}/tui_rt" \
+  COLABD_SKIP_AUTO_STOP=1 NO_COLOR=1 "${UPD_BOX}/git_tui/bin/colabd" 2>&1)"
+printf '%s\n' "$TUI_UPD_OUT" | grep -q 'colabd 检查与更新中心'
+printf '%s\n' "$TUI_UPD_OUT" | grep -q '更新成功'
+printf '%s\n' "$TUI_UPD_OUT" | grep -q '待重载'
+[[ "$(XDG_CONFIG_HOME="${UPD_BOX}/fresh_cfg" "${UPD_BOX}/git_tui/bin/colabd" --version)" == "colabd 0.2.1" ]]
+
+# Unit checks: GitHub slug parser + active-instance reload guard (must NOT exec when MANAGED_SESSION=1)
+bash --noprofile --norc -c "
+  set -euo pipefail
+  export TMPDIR='${UPD_BOX}'
+  COLABD_ROOT='${ROOT_DIR}'
+  COLABD_LIB_DIR='${ROOT_DIR}/lib'
+  source '${ROOT_DIR}/lib/core.sh'
+  source '${ROOT_DIR}/lib/env.sh'
+  source '${ROOT_DIR}/lib/auth.sh'
+  source '${ROOT_DIR}/lib/lifecycle.sh'
+  source '${ROOT_DIR}/lib/update.sh'
+  source '${ROOT_DIR}/lib/ui.sh'
+  [[ \"\$(_update_parse_github_slug 'https://github.com/MisterRabbit0w0/colabd.git')\" == 'MisterRabbit0w0/colabd' ]]
+  [[ \"\$(_update_parse_github_slug 'https://github.com/MisterRabbit0w0/colabd/')\" == 'MisterRabbit0w0/colabd' ]]
+  [[ \"\$(_update_parse_github_slug 'git@github.com:MisterRabbit0w0/colabd.git')\" == 'MisterRabbit0w0/colabd' ]]
+  ! _update_parse_github_slug 'https://example.com/a/b.git' >/dev/null 2>&1
+  MANAGED_SESSION=1
+  ACTIVE_SESSION_NAME='live-gpu'
+  if reload_colabd_panel >/dev/null 2>&1; then
+    echo 'reload_colabd_panel must refuse reload while MANAGED_SESSION=1' >&2
+    exit 1
+  fi
+  rm -rf \"\$STATE_DIR\"
+"
 
 echo "ALL TESTS PASSED."

@@ -121,6 +121,8 @@ colabd down --all              # 扫描并释放所有账号的残留 Colab 实�
 colabd env [status|setup|upgrade|reset]
                                # 查看、初始化、升级或重建独立 uv Python 3.12 隔离环境
 colabd doctor                  # 等同于 colabd env status，诊断本地运行环境与依赖
+colabd update [--check] [--with-env] [--yes] [--branch BRANCH] [--repo URL]
+                               # 检查或一键更新 colabd 本体（支持 Git 仓库与本地副本安装，可选同步升级 CLI 环境）
 colabd version                 # 查看版本号
 ```
 

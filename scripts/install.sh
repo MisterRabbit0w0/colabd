@@ -46,6 +46,26 @@ if [[ -n "$LOCAL_ROOT" ]]; then
     cp -R "${LOCAL_ROOT}/bin" "${LOCAL_ROOT}/lib" "${LOCAL_ROOT}/scripts" "$INSTALL_HOME/"
     find "${INSTALL_HOME}/lib" -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
     find "${INSTALL_HOME}/lib" -type f -name '*.pyc' -exec rm -f {} + 2>/dev/null || true
+    LOCAL_COMMIT=""
+    LOCAL_BRANCH=""
+    LOCAL_ORIGIN=""
+    if command -v git >/dev/null 2>&1 && git -C "$LOCAL_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+      LOCAL_COMMIT="$(git -C "$LOCAL_ROOT" rev-parse HEAD 2>/dev/null || true)"
+      LOCAL_BRANCH="$(git -C "$LOCAL_ROOT" symbolic-ref --short -q HEAD 2>/dev/null || true)"
+      LOCAL_ORIGIN="$(git -C "$LOCAL_ROOT" remote get-url origin 2>/dev/null || true)"
+    fi
+    META_REPO_URL="$REPO_URL"
+    if [[ -z "${COLABD_REPO_URL:-}" && -n "$LOCAL_ORIGIN" ]]; then
+      META_REPO_URL="$LOCAL_ORIGIN"
+    fi
+    {
+      echo "# colabd installation metadata (auto-managed)"
+      printf 'INSTALL_SOURCE_TYPE=%s\n' "local_copy"
+      printf 'INSTALL_COMMIT=%s\n' "$LOCAL_COMMIT"
+      printf 'INSTALL_BRANCH=%s\n' "${LOCAL_BRANCH:-main}"
+      printf 'INSTALL_REPO_URL=%s\n' "$META_REPO_URL"
+      printf 'INSTALL_UPDATED_AT=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || true)"
+    } > "${INSTALL_HOME}/.colabd-install-meta"
   fi
 else
   if ! command -v git >/dev/null 2>&1; then

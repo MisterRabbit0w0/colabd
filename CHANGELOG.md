@@ -3,6 +3,12 @@
 All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- Built-in self-update center in the interactive TUI panel (option `8`) and `colabd update [--check] [--with-env] [--yes] [--branch BRANCH] [--repo URL]` CLI subcommand, supporting both Git checkouts (including shallow clones) and copied installations (`make install`), with syntax validation, automatic rollback, dirty/diverged repo guards, active-runtime reload protection, and one-click hot reload.
+
 ## [0.1.0] - 2026-11-26
 
 ### Added

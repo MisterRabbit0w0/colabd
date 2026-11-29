@@ -146,6 +146,8 @@ colabd down --all              # Sweep and stop active runtimes across ALL accou
 colabd env [status|setup|upgrade|reset]
                                # Inspect, bootstrap, upgrade, or rebuild the isolated uv venv
 colabd doctor                  # Alias for 'colabd env status'
+colabd update [--check] [--with-env] [--yes] [--branch BRANCH] [--repo URL]
+                               # Check for updates or self-update colabd (Git & local copy installs)
 colabd version                 # Print colabd version
 ```
 

@@ -31,6 +31,8 @@ source "${COLABD_LIB_DIR}/env.sh"
 source "${COLABD_LIB_DIR}/auth.sh"
 # shellcheck source=../lib/lifecycle.sh
 source "${COLABD_LIB_DIR}/lifecycle.sh"
+# shellcheck source=../lib/update.sh
+source "${COLABD_LIB_DIR}/update.sh"
 # shellcheck source=../lib/ui.sh
 source "${COLABD_LIB_DIR}/ui.sh"
 
@@ -70,6 +72,8 @@ Usage:
   colabd down --all                       Scan and release active runtimes across ALL accounts
   colabd env [status|setup|upgrade|reset] Manage colabd's isolated uv Python 3.12 + colab CLI runtime
   colabd doctor                           Alias for 'colabd env status'
+  colabd update [--check] [--with-env] [--yes|-y] [--branch BRANCH] [--repo URL]
+                                          Check for updates or update colabd to the latest version
   colabd settings                         Open the persistent configuration menu
   colabd version                          Print colabd version
   colabd help                             Show this help message
@@ -583,6 +587,12 @@ main() {
       COLABD_SKIP_AUTO_STOP=1
       shift
       handle_models_cli "$@"
+      exit $?
+      ;;
+    update|upgrade)
+      COLABD_SKIP_AUTO_STOP=1
+      shift
+      handle_update_cli "$@"
       exit $?
       ;;
   esac

@@ -874,6 +874,159 @@ page_settings() {
   done
 }
 
+reload_colabd_panel() {
+  if is_bg_running || [[ "${MANAGED_SESSION:-0}" -eq 1 ]]; then
+    echo "${C_YELLOW}[提示] 当前仍有运行中的 Colab 实例 (${ACTIVE_SESSION_NAME:-$SESSION_NAME})，无法直接热重载面板。${C_RESET}"
+    echo "请先销毁实例，或退出面板后重新执行 'colabd' 以加载新版。"
+    return 1
+  fi
+  echo "${C_CYAN}[重载] 正在重新加载新版 colabd 面板...${C_RESET}"
+  restore_oauth_swap_if_needed
+  trap - EXIT TERM HUP INT
+  rm -rf "$STATE_DIR"
+  exec "${COLABD_ROOT}/bin/colabd"
+}
+
+_ui_run_panel_update_flow() {
+  local with_env="${1:-0}"
+
+  echo ""
+  if ! perform_colabd_update "0"; then
+    return 1
+  fi
+
+  if [[ "${UPDATE_APPLIED:-0}" -eq 1 ]]; then
+    UPDATE_PENDING_RELOAD=1
+  fi
+
+  if [[ "$with_env" == "1" ]]; then
+    echo ""
+    do_install_or_update_cli || true
+  fi
+
+  if [[ "${UPDATE_PENDING_RELOAD:-0}" -eq 1 ]]; then
+    echo ""
+    if is_bg_running || [[ "${MANAGED_SESSION:-0}" -eq 1 ]]; then
+      echo "${C_YELLOW}[更新已落盘] 新版本已写入磁盘；检测到当前有运行中的 Colab 实例 (${ACTIVE_SESSION_NAME:-$SESSION_NAME})。${C_RESET}"
+      echo "  1) 保持当前实例继续运行（稍后退出面板并重新执行 'colabd' 即生效）"
+      echo "  2) 立即销毁当前实例并热重载新版 colabd 面板"
+      read -r -p "请选择 [1]: " live_rel
+      if [[ "${live_rel:-1}" == "2" ]]; then
+        if stop_colab_instance; then
+          reload_colabd_panel || true
+        else
+          echo "${C_RED}[提示] 销毁当前实例失败，已保持当前面板进程以防止算力失联。${C_RESET}"
+        fi
+      fi
+    else
+      read -r -p "更新已完成，是否立即重启并热重载新版 colabd 面板? [Y/n]: " rel_yn
+      if [[ ! "${rel_yn:-Y}" =~ ^[Nn]$ ]]; then
+        reload_colabd_panel || true
+      fi
+    fi
+  fi
+  return 0
+}
+
+page_update() {
+  detect_colabd_install_info
+  if [[ "$UPDATE_STATE" == "unknown" ]]; then
+    echo ""
+    echo "${C_CYAN}[检查更新] 正在连接远端仓库检查 colabd 最新版本...${C_RESET}"
+    check_colabd_update || true
+  fi
+
+  while true; do
+    clear 2>/dev/null || true
+    detect_colabd_install_info
+
+    local mode_label="本地副本安装"
+    if [[ "$UPDATE_INSTALL_MODE" == "git" ]]; then
+      mode_label="Git 仓库"
+      if [[ "$UPDATE_DETACHED" == "1" ]]; then
+        mode_label="${mode_label} | ${C_YELLOW}detached HEAD${C_RESET}"
+      elif [[ "$UPDATE_DIRTY" == "1" ]]; then
+        mode_label="${mode_label} | ${C_YELLOW}存在未提交修改${C_RESET}"
+      else
+        mode_label="${mode_label} | 工作区干净"
+      fi
+    fi
+
+    local cli_ver="未安装"
+    local colab_bin=""
+    colab_bin="$(resolve_colab_bin 2>/dev/null || true)"
+    if [[ -n "$colab_bin" ]]; then
+      cli_ver="$("$colab_bin" version 2>/dev/null | head -n 1 || echo "已安装")"
+    fi
+
+    local reload_note=""
+    if [[ "${UPDATE_PENDING_RELOAD:-0}" -eq 1 ]]; then
+      reload_note="  ${C_GREEN}[磁盘已更新，待重载生效]${C_RESET}"
+    fi
+
+    echo "${C_BOLD}${C_CYAN}====================== colabd 检查与更新中心 ======================${C_RESET}"
+    echo "  当前版本   : ${C_BOLD}v${UPDATE_LOCAL_VERSION}${C_RESET}$( [[ -n "$UPDATE_LOCAL_SHORT" ]] && echo " (${UPDATE_LOCAL_SHORT})" )${reload_note}"
+    echo "  安装位置   : ${COLABD_ROOT} (${mode_label})"
+    echo "  跟踪源     : ${UPDATE_REPO_URL} (分支: ${C_BOLD}${UPDATE_BRANCH}${C_RESET})"
+    echo "  远端状态   : $(format_update_badge)$( [[ -n "$UPDATE_CHECKED_AT" ]] && echo " ${C_DIM}[检测于 ${UPDATE_CHECKED_AT}]${C_RESET}" )"
+    if [[ -n "$UPDATE_REMOTE_SHORT" ]]; then
+      echo "  远端最新   : $( [[ -n "$UPDATE_REMOTE_VERSION" ]] && echo "v${UPDATE_REMOTE_VERSION} " )(${UPDATE_REMOTE_SHORT})"
+    fi
+    echo "  运行环境   : $(format_runtime_badge)"
+    echo "  Colab CLI  : ${cli_ver}"
+    if [[ -n "$UPDATE_CHANGELOG" ]]; then
+      echo ""
+      echo "  ${C_BOLD}待拉取更新内容 (最近提交):${C_RESET}"
+      printf '%s\n' "$UPDATE_CHANGELOG" | sed 's/^/    • /'
+    fi
+    if is_bg_running || [[ "${MANAGED_SESSION:-0}" -eq 1 ]]; then
+      echo ""
+      echo "  ${C_YELLOW}[注意] 当前有运行中的 Colab 实例 (${ACTIVE_SESSION_NAME:-$SESSION_NAME})；更新代码不会中断远端服务。${C_RESET}"
+    fi
+    echo "${C_CYAN}-------------------------------------------------------------------${C_RESET}"
+    echo "  1) 重新检查远端最新版本 (Git / GitHub)"
+    echo "  2) 更新 colabd 面板至最新版本 (保留配置、多账号与独立环境)"
+    echo "  3) 升级独立 uv 隔离环境中的 google-colab-cli (colabd env upgrade)"
+    echo "  4) 一键全部更新 (更新 colabd 面板 + 升级 google-colab-cli)"
+    if [[ "${UPDATE_PENDING_RELOAD:-0}" -eq 1 ]]; then
+      echo "  5) ${C_GREEN}立即重启并热重载新版 colabd 面板${C_RESET}"
+    fi
+    echo "  0) 返回主菜单"
+    echo "${C_CYAN}===================================================================${C_RESET}"
+    local max_opt="4"
+    [[ "${UPDATE_PENDING_RELOAD:-0}" -eq 1 ]] && max_opt="5"
+    read -r -p "请选择操作编号 [0-${max_opt}]: " u_opt
+
+    case "${u_opt:-0}" in
+      1|r|R)
+        echo ""
+        echo "${C_CYAN}[检查更新] 正在连接远端仓库检查最新版本...${C_RESET}"
+        check_colabd_update || true
+        ;;
+      2)
+        _ui_run_panel_update_flow "0" || true
+        read -r -p "按回车继续..." _
+        ;;
+      3)
+        do_install_or_update_cli || true
+        read -r -p "按回车继续..." _
+        ;;
+      4)
+        _ui_run_panel_update_flow "1" || true
+        read -r -p "按回车继续..." _
+        ;;
+      5)
+        if [[ "${UPDATE_PENDING_RELOAD:-0}" -eq 1 ]]; then
+          reload_colabd_panel || read -r -p "按回车继续..." _
+        fi
+        ;;
+      0|b|B|"")
+        break
+        ;;
+    esac
+  done
+}
+
 run_interactive_loop() {
   refresh_colab_auth_status "" 0 || true
 
@@ -906,6 +1059,13 @@ run_interactive_loop() {
     if [[ -n "$ep" ]]; then
       echo "  访问入口   : ${C_GREEN}${C_BOLD}${ep}${C_RESET}"
     fi
+    local update_hint=""
+    if [[ "${UPDATE_PENDING_RELOAD:-0}" -eq 1 ]]; then
+      update_hint=" ${C_GREEN}[已更新，待重载]${C_RESET}"
+    elif [[ "$UPDATE_STATE" == "update_available" ]]; then
+      update_hint=" ${C_YELLOW}[发现新版本: ${UPDATE_REMOTE_SHORT}]${C_RESET}"
+    fi
+
     echo "${C_CYAN}-------------------------------------------------------------------------${C_RESET}"
     echo "  1) 启动 / 重启 Colab 实例与大模型隧道服务"
     echo "  2) 状态监控页 (硬件/驱动/引擎状态、云盘直落、API 探测、colab usage 余额)"
@@ -914,9 +1074,10 @@ run_interactive_loop() {
     echo "  5) 设置页 (切换引擎与分级模型 / 自定义 HF / 存储拓扑 / 隧道，自动保存)"
     echo "  6) Colab 账号管理与授权中心 (登录去重 / 秒切 / 权限补齐 / 安全移除 / 全局释放)"
     echo "  7) 手动销毁当前 Colab 实例 (保持面板打开以便修改配置重开)"
+    echo "  8) 检查与更新 colabd 面板 (版本检测 / 一键更新与热重载 / 升级 CLI 环境)${update_hint}"
     echo "  0) 退出面板 (自动执行 colab stop 回收实例与释放算力)"
     echo "${C_CYAN}=========================================================================${C_RESET}"
-    read -r -p "请输入选项编号 [0-7]: " main_opt
+    read -r -p "请输入选项编号 [0-8]: " main_opt
 
     case "${main_opt:-}" in
       1) action_start_or_restart ;;
@@ -929,6 +1090,7 @@ run_interactive_loop() {
         stop_colab_instance
         read -r -p "按回车返回主菜单..." _
         ;;
+      8|u|U) page_update ;;
       0|q|Q)
         if [[ "$dio_st" == "streaming_api" || "$dio_st" == "writing_fuse" || "$dio_st" == "flushing" ]]; then
           echo ""
