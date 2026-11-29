@@ -106,10 +106,20 @@ LOCAL_BIND: str = str(CONFIG.get("local_bind", "127.0.0.1"))
 WORK_DIR = Path(os.environ.get("MAYA_WORK_ROOT", "/content"))
 DRIVE_MOUNT_ROOT = Path(os.environ.get("MAYA_DRIVE_MOUNT_ROOT", "/content/drive/MyDrive"))
 DRIVEFS_CACHE_ROOT = Path(os.environ.get("COLABD_DRIVEFS_CACHE_DIR", "/root/.config/Google/DriveFS"))
+RCLONE_CACHE_ROOT = Path(os.environ.get("COLABD_RCLONE_CACHE_DIR", "/content/.cache/rclone"))
+RCLONE_CONFIG_ROOT = Path(os.environ.get("COLABD_RCLONE_CONFIG_DIR", "/content/.config/rclone"))
 
 HF_BASE_URL = os.environ.get("COLABD_HF_BASE_URL", "https://huggingface.co").rstrip("/")
 DRIVE_API_BASE = os.environ.get("COLABD_DRIVE_API_BASE", "https://www.googleapis.com/drive/v3").rstrip("/")
 DRIVE_UPLOAD_BASE = os.environ.get("COLABD_DRIVE_UPLOAD_BASE", "https://www.googleapis.com/upload/drive/v3").rstrip("/")
+DRIVE_QUOTA_PROJECT: str = str(
+    CONFIG.get("drive_quota_project", "")
+    or os.environ.get("COLABD_DRIVE_QUOTA_PROJECT", "")
+    or os.environ.get("GOOGLE_CLOUD_QUOTA_PROJECT", "")
+).strip()
+DRIVE_FULL_SCOPE = "https://www.googleapis.com/auth/drive"
+_DEFAULT_TOKEN_URI = "https://oauth2.googleapis.com/token"
+_DEFAULT_TOKENINFO_URL = "https://oauth2.googleapis.com/tokeninfo"
 
 MULTIPART_MIN_BYTES = max(1024 * 1024, int(os.environ.get("COLABD_MULTIPART_MIN_BYTES", str(64 * 1024 * 1024))))
 _raw_drive_chunk = int(os.environ.get("COLABD_DRIVE_CHUNK_BYTES", str(16 * 1024 * 1024)))
@@ -271,16 +281,101 @@ def check_health_response(status_code: int, body_bytes: bytes) -> Tuple[bool, st
 
 
 def _measure_drivefs_cache_gb() -> float:
-    if not DRIVEFS_CACHE_ROOT.exists():
-        return 0.0
     total = 0
-    for dirpath, _dirnames, filenames in os.walk(DRIVEFS_CACHE_ROOT, followlinks=False):
-        for fn in filenames:
-            try:
-                total += (Path(dirpath) / fn).stat().st_size
-            except OSError:
-                pass
+    seen_roots = set()
+    for root in (DRIVEFS_CACHE_ROOT, RCLONE_CACHE_ROOT):
+        if not root.exists():
+            continue
+        real_root = os.path.realpath(str(root))
+        if real_root in seen_roots:
+            continue
+        seen_roots.add(real_root)
+        for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
+            for fn in filenames:
+                try:
+                    total += (Path(dirpath) / fn).stat().st_size
+                except OSError:
+                    pass
     return round(total / (1024 ** 3), 2)
+
+
+def _read_rclone_rc_addr() -> Optional[str]:
+    env_addr = os.environ.get("COLABD_RCLONE_RC_ADDR", "").strip()
+    if env_addr:
+        return env_addr
+    rc_file = RCLONE_CONFIG_ROOT / "rc_addr"
+    if rc_file.is_file():
+        try:
+            val = rc_file.read_text(encoding="utf-8").strip()
+            if val:
+                return val
+        except OSError:
+            pass
+    return None
+
+
+def _post_rclone_vfs_refresh(rc_addr: str, target_dir: str) -> Tuple[bool, bool]:
+    """Send a single non-recursive `/vfs/refresh` call.
+
+    Returns `(http_ok, result_all_ok)` where `result_all_ok` is True only when
+    rclone's JSON `result` map reports `"OK"` (not `"file does not exist"`).
+    """
+    body: Dict[str, Any] = {"dir": target_dir} if target_dir else {}
+    req = urllib.request.Request(
+        f"http://{rc_addr}/vfs/refresh",
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        ok_http = 200 <= getattr(resp, "status", 200) < 300
+        raw = resp.read().decode("utf-8", errors="replace").strip()
+    if not ok_http:
+        return False, False
+    if not raw:
+        return True, True
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return True, True
+    res_map = parsed.get("result") if isinstance(parsed, dict) else None
+    if isinstance(res_map, dict) and res_map:
+        all_ok = all(str(v).upper() == "OK" for v in res_map.values())
+        return True, all_ok
+    return True, True
+
+
+def _refresh_rclone_vfs(rel_folder: str) -> bool:
+    """Notify local rclone RC endpoint to invalidate VFS dir cache after Drive API upload.
+
+    Because rclone's `/vfs/refresh` returns HTTP 200 with `"file does not exist"` when a
+    newly created subfolder is not yet in VFS cache, falls back to refreshing each ancestor
+    prefix top-down non-recursively (O(depth), never scanning unrelated Drive folders).
+    """
+    rc_addr = _read_rclone_rc_addr()
+    if not rc_addr:
+        return False
+    cleaned = rel_folder.strip("/")
+    try:
+        http_ok, all_ok = _post_rclone_vfs_refresh(rc_addr, cleaned)
+        if http_ok and all_ok:
+            return True
+        if not cleaned:
+            return http_ok
+        # Newly created folder hierarchy not yet cached by rclone: walk prefixes top-down.
+        parts = [p for p in cleaned.split("/") if p]
+        prefixes = [""]
+        cur = ""
+        for part in parts:
+            cur = f"{cur}/{part}" if cur else part
+            prefixes.append(cur)
+        last_ok = False
+        for pref in prefixes:
+            h_ok, r_ok = _post_rclone_vfs_refresh(rc_addr, pref)
+            last_ok = h_ok and r_ok
+        return last_ok
+    except Exception:
+        return False
 
 
 def _is_on_drive_mount(path: Path) -> bool:
@@ -339,17 +434,73 @@ def cleanup_temp_files(root: Path) -> None:
 
 
 def flush_drivefs_before_exit() -> None:
-    """Best-effort flush of pending FUSE DriveFS writes before VM teardown."""
+    """Best-effort flush of pending FUSE DriveFS / rclone writes before VM teardown."""
     if not _wrote_via_fuse or not DRIVE_MOUNT_ROOT.exists():
         return
     if os.environ.get("COLABD_SKIP_DRIVE_FLUSH") == "1":
         return
-    emit_telemetry(drive_io_state="flushing", drive_io_detail="退出前正在刷新 DriveFS 写缓存至 Google Drive...")
-    log("[DRIVE] 检测到本次曾通过 FUSE 写入 Google Drive，正在执行退出前刷盘 (os.sync + drive.flush_and_unmount)...")
+    emit_telemetry(drive_io_state="flushing", drive_io_detail="退出前正在刷新云盘 FUSE 写缓存至 Google Drive...")
+    log("[DRIVE] 检测到本次曾通过 FUSE 写入 Google Drive，正在执行退出前刷盘...")
     try:
         os.sync()
     except OSError:
         pass
+
+    mp_marker = RCLONE_CONFIG_ROOT / "mount_point"
+    rc_addr_file = RCLONE_CONFIG_ROOT / "rc_addr"
+    rc_addr = _read_rclone_rc_addr()
+    mp_str = str(DRIVE_MOUNT_ROOT)
+    if mp_marker.is_file():
+        try:
+            mp_str = mp_marker.read_text(encoding="utf-8").strip() or mp_str
+        except OSError:
+            pass
+    # Distinguish active rclone mount (mounted directly on MyDrive) from Colab DriveFS (mounted on /content/drive)
+    rclone_mounted = bool(mp_str and os.path.ismount(mp_str))
+    rclone_rc_alive = False
+    if (rclone_mounted or mp_marker.is_file() or rc_addr) and rc_addr:
+        deadline = time.time() + 30.0
+        while time.time() < deadline:
+            try:
+                req = urllib.request.Request(
+                    f"http://{rc_addr}/vfs/stats",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=4) as resp:
+                    st = json.loads(resp.read().decode("utf-8", errors="replace"))
+                rclone_rc_alive = True
+                dc = st.get("diskCache") if isinstance(st, dict) else None
+                if not isinstance(dc, dict) or (
+                    int(dc.get("uploadsInProgress") or 0) == 0
+                    and int(dc.get("uploadsQueued") or 0) == 0
+                ):
+                    break
+            except Exception:
+                break
+            time.sleep(1.0)
+    if rclone_mounted or rclone_rc_alive:
+        for umount_cmd in (["fusermount3", "-u", mp_str], ["fusermount", "-u", mp_str]):
+            if shutil.which(umount_cmd[0]):
+                res = subprocess.run(umount_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                if res.returncode == 0:
+                    for marker in (rc_addr_file, mp_marker):
+                        try:
+                            marker.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    log("[DRIVE] rclone VFS 缓存刷新并卸载完成。")
+                    return
+        log("[DRIVE] 已完成 os.sync() 与 rclone VFS 刷盘检查。")
+        return
+    # Clean stale rclone markers if DriveFS is currently mounted instead
+    for marker in (rc_addr_file, mp_marker):
+        try:
+            marker.unlink(missing_ok=True)
+        except OSError:
+            pass
+
     try:
         from google.colab import drive as _colab_drive  # type: ignore
 
@@ -762,51 +913,234 @@ def _download_hf_local_multipart(url: str, dst: Path, total: int, workers: int) 
     return dst
 
 
+_drive_token_cache: Dict[str, Any] = {"token": "", "expires_at": 0.0, "quota_project": ""}
+
+
+def _drive_api_headers(token: str, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    headers: Dict[str, str] = {
+        "Authorization": f"Bearer {token}",
+        "User-Agent": "colabd/0.2",
+    }
+    qp = str(_drive_token_cache.get("quota_project") or DRIVE_QUOTA_PROJECT or "").strip()
+    if qp:
+        headers["X-Goog-User-Project"] = qp
+    if extra:
+        headers.update(extra)
+    return headers
+
+
+def _token_has_drive_scope(access_token: str) -> bool:
+    """Verify via OAuth2 tokeninfo that `access_token` genuinely carries full Drive scope."""
+    if not access_token:
+        return False
+    base = (os.environ.get("COLABD_TOKENINFO_URL") or _DEFAULT_TOKENINFO_URL).rstrip("?")
+    qs = urllib.parse.urlencode({"access_token": access_token})
+    try:
+        req = urllib.request.Request(f"{base}?{qs}", method="GET")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            info = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if isinstance(info, dict):
+            scopes = set(str(info.get("scope") or "").split())
+            return DRIVE_FULL_SCOPE in scopes
+    except Exception:
+        return False
+    return False
+
+
+def _probe_drive_api_access(access_token: str, quota_project: str = "") -> bool:
+    """Verify that `access_token` can actually call Google Drive API v3 (not blocked by 403 quota project)."""
+    if not access_token:
+        return False
+    if os.environ.get("COLABD_SKIP_DRIVE_API_PROBE") == "1":
+        return True
+    headers: Dict[str, str] = {"Authorization": f"Bearer {access_token}", "User-Agent": "colabd/0.2"}
+    qp = quota_project.strip()
+    if qp:
+        headers["X-Goog-User-Project"] = qp
+    req = urllib.request.Request(f"{DRIVE_API_BASE}/about?fields=user", headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return 200 <= getattr(resp, "status", 200) < 300
+    except urllib.error.HTTPError as exc:
+        err_txt = ""
+        try:
+            err_txt = exc.read().decode("utf-8", errors="replace").lower()
+        except Exception:
+            pass
+        if exc.code == 403 and any(
+            m in err_txt for m in ("quota project", "has not been used in project", "accessnotconfigured", "service_disabled", "x-goog-user-project")
+        ):
+            log(
+                "[DRIVE-API][WARN] Drive API 返回 HTTP 403 需要 GCP Quota Project "
+                "(请在本地设置 DRIVE_QUOTA_PROJECT，或使用自定义 Desktop OAuth 客户端 ~/.colab-cli-oauth-config.json)。"
+            )
+        return False
+    except Exception:
+        return False
+
+
+def _refresh_drive_token_from_adc_file(cand: Path) -> Optional[Tuple[str, float, str]]:
+    """Strip downgraded token/expiry/scopes from an authorized_user ADC JSON and mint a Drive token."""
+    if not cand or not cand.is_file():
+        return None
+    try:
+        raw = json.loads(cand.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    ctype = str(raw.get("type") or "").strip()
+    if ctype and ctype != "authorized_user":
+        return None
+    client_id = str(raw.get("client_id") or "").strip()
+    client_secret = str(raw.get("client_secret") or "").strip()
+    refresh_token = str(raw.get("refresh_token") or "").strip()
+    if not (client_id and client_secret and refresh_token):
+        return None
+    token_uri = (
+        os.environ.get("COLABD_TOKEN_URI", "").strip()
+        or str(raw.get("token_uri") or "").strip()
+        or _DEFAULT_TOKEN_URI
+    )
+    quota_project = (
+        DRIVE_QUOTA_PROJECT
+        or os.environ.get("COLABD_DRIVE_QUOTA_PROJECT", "").strip()
+        or os.environ.get("GOOGLE_CLOUD_QUOTA_PROJECT", "").strip()
+        or str(raw.get("quota_project_id") or "").strip()
+    )
+    form = urllib.parse.urlencode(
+        {
+            "grant_type": "refresh_token",
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "refresh_token": refresh_token,
+            "scope": DRIVE_FULL_SCOPE,
+        }
+    ).encode("utf-8")
+    try:
+        req = urllib.request.Request(
+            token_uri,
+            data=form,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception:
+        return None
+    if not isinstance(data, dict) or not data.get("access_token"):
+        return None
+    tok = str(data["access_token"])
+    granted = set(str(data.get("scope") or "").split())
+    if DRIVE_FULL_SCOPE not in granted and not _token_has_drive_scope(tok):
+        return None
+    if not _probe_drive_api_access(tok, quota_project=quota_project):
+        return None
+    try:
+        expires_in = int(data.get("expires_in") or 3000)
+    except (TypeError, ValueError):
+        expires_in = 3000
+    return tok, time.time() + max(60, expires_in), quota_project
+
+
 def _get_drive_api_token(force_refresh: bool = False) -> Optional[str]:
-    """Acquire (or force-refresh) an OAuth access token with Drive scope on Colab VM.
+    """Acquire (or force-refresh) a verified full-Drive OAuth access token on the Colab VM.
 
     Checks in order:
       1. `COLABD_DRIVE_ACCESS_TOKEN` env var (for tests / explicit injection).
-      2. `google.auth.default(scopes=[drive])` (standard ADC chain).
-      3. Persistent Colab / gcloud ADC files on disk (`/content/.config/application_default_credentials.json`,
-         `~/.config/gcloud/application_default_credentials.json`) so auth survives `colab restart-kernel`.
+      2. In-memory cached Drive-scoped token (unless `force_refresh=True` or near expiry).
+      3. Persistent `authorized_user` ADC files on disk (`GOOGLE_APPLICATION_CREDENTIALS`,
+         `/content/.config/application_default_credentials.json`,
+         `~/.config/gcloud/application_default_credentials.json`), explicitly stripping any
+         downgraded `token`/`expiry`/`scopes`, preserving `quota_project_id`, requesting `drive`
+         scope, and verifying live Drive API access so auth survives `colab restart-kernel`
+         without false positives.
+      4. `google.auth.default(scopes=[drive])` (for service accounts / metadata creds),
+         verified for actual `drive` scope & Drive API access.
+      5. `gcloud auth print-access-token` verified for actual `drive` scope & Drive API access.
     """
     env_tok = os.environ.get("COLABD_DRIVE_ACCESS_TOKEN", "").strip()
     if env_tok:
+        if DRIVE_QUOTA_PROJECT and not _drive_token_cache["quota_project"]:
+            _drive_token_cache["quota_project"] = DRIVE_QUOTA_PROJECT
         return env_tok
 
-    scopes = ["https://www.googleapis.com/auth/drive"]
+    if not force_refresh and _drive_token_cache["token"] and time.time() < (_drive_token_cache["expires_at"] - 120.0):
+        return str(_drive_token_cache["token"])
+
+    adc_candidates: List[Path] = []
+    env_adc = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+    if env_adc:
+        adc_candidates.append(Path(os.path.expanduser(env_adc)))
+    vm_adc = os.environ.get("COLABD_VM_ADC_FILE", "/content/.config/application_default_credentials.json").strip()
+    if vm_adc:
+        adc_candidates.append(Path(os.path.expanduser(vm_adc)))
+    adc_candidates.append(Path.home() / ".config" / "gcloud" / "application_default_credentials.json")
+
+    seen_adc = set()
+    for cand in adc_candidates:
+        key = str(cand)
+        if key in seen_adc:
+            continue
+        seen_adc.add(key)
+        res = _refresh_drive_token_from_adc_file(cand)
+        if res is not None:
+            tok, exp_ts, qp = res
+            _drive_token_cache["token"] = tok
+            _drive_token_cache["expires_at"] = exp_ts
+            _drive_token_cache["quota_project"] = qp
+            return tok
+
     try:
         import google.auth  # type: ignore
         from google.auth.transport.requests import Request as _GReq  # type: ignore
 
-        creds, _ = google.auth.default(scopes=scopes)
+        os.environ.setdefault("GCE_METADATA_TIMEOUT", "1")
+        _orig_gce = None
+        _meta_mod = None
+        _orig_proj = None
+        _csdk_mod = None
+        if sys.platform != "linux" and not os.environ.get("GCE_METADATA_HOST"):
+            try:
+                from google.auth.compute_engine import _metadata as _meta_mod  # type: ignore
+
+                _orig_gce = getattr(_meta_mod, "is_on_gce", None)
+                if _orig_gce is not None:
+                    _meta_mod.is_on_gce = lambda *a, **kw: False
+            except Exception:
+                _meta_mod = None
+        try:
+            from google.auth import _cloud_sdk as _csdk_mod  # type: ignore
+
+            _orig_proj = getattr(_csdk_mod, "get_project_id", None)
+            if _orig_proj is not None:
+                _csdk_mod.get_project_id = lambda: None
+        except Exception:
+            _csdk_mod = None
+        try:
+            creds, _ = google.auth.default(scopes=[DRIVE_FULL_SCOPE])
+        finally:
+            if _meta_mod is not None and _orig_gce is not None:
+                _meta_mod.is_on_gce = _orig_gce
+            if _csdk_mod is not None and _orig_proj is not None:
+                _csdk_mod.get_project_id = _orig_proj
+
         if force_refresh or not creds.valid or not creds.token:
             creds.refresh(_GReq())
-        if creds.token:
-            return str(creds.token)
-    except Exception:
-        pass
-
-    try:
-        from google.oauth2.credentials import Credentials as _GUserCreds  # type: ignore
-        from google.auth.transport.requests import Request as _GReq  # type: ignore
-
-        adc_candidates = [
-            Path(os.environ.get("COLABD_VM_ADC_FILE", "/content/.config/application_default_credentials.json")),
-            Path.home() / ".config" / "gcloud" / "application_default_credentials.json",
-        ]
-        for cand in adc_candidates:
-            if not cand.is_file():
-                continue
-            try:
-                creds = _GUserCreds.from_authorized_user_file(str(cand), scopes=scopes)
-                if force_refresh or not creds.valid or not creds.token:
-                    creds.refresh(_GReq())
-                if creds.token:
-                    return str(creds.token)
-            except Exception:
-                continue
+        granted = set(getattr(creds, "granted_scopes", None) or [])
+        qp = (
+            DRIVE_QUOTA_PROJECT
+            or os.environ.get("COLABD_DRIVE_QUOTA_PROJECT", "").strip()
+            or os.environ.get("GOOGLE_CLOUD_QUOTA_PROJECT", "").strip()
+            or str(getattr(creds, "quota_project_id", "") or "").strip()
+        )
+        if creds.token and (DRIVE_FULL_SCOPE in granted or _token_has_drive_scope(str(creds.token))):
+            tok = str(creds.token)
+            if _probe_drive_api_access(tok, quota_project=qp):
+                _drive_token_cache["token"] = tok
+                _drive_token_cache["expires_at"] = time.time() + 1800.0
+                _drive_token_cache["quota_project"] = qp
+                return tok
     except Exception:
         pass
 
@@ -818,7 +1152,15 @@ def _get_drive_api_token(force_refresh: bool = False) -> Optional[str]:
                 text=True,
                 timeout=15,
             ).strip()
-            if tok:
+            qp = (
+                DRIVE_QUOTA_PROJECT
+                or os.environ.get("COLABD_DRIVE_QUOTA_PROJECT", "").strip()
+                or os.environ.get("GOOGLE_CLOUD_QUOTA_PROJECT", "").strip()
+            )
+            if tok and _token_has_drive_scope(tok) and _probe_drive_api_access(tok, quota_project=qp):
+                _drive_token_cache["token"] = tok
+                _drive_token_cache["expires_at"] = time.time() + 1800.0
+                _drive_token_cache["quota_project"] = qp
                 return tok
         except Exception:
             pass
@@ -831,9 +1173,8 @@ def _drive_api_request_json(token: str, method: str, url: str, body: Optional[Di
     last_exc: Optional[BaseException] = None
     refreshed_401 = False
     for attempt in range(4):
-        headers = {"Authorization": f"Bearer {cur_token}", "User-Agent": "colabd/0.2"}
-        if data_bytes is not None:
-            headers["Content-Type"] = "application/json; charset=utf-8"
+        extra = {"Content-Type": "application/json; charset=utf-8"} if data_bytes is not None else None
+        headers = _drive_api_headers(cur_token, extra=extra)
         try:
             req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
             with urllib.request.urlopen(req, timeout=45) as resp:
@@ -913,7 +1254,7 @@ def _drive_start_resumable_session(
     filename: str,
     total: Optional[int],
     existing_file_id: Optional[str] = None,
-) -> str:
+) -> Tuple[str, str]:
     if existing_file_id:
         url = f"{DRIVE_UPLOAD_BASE}/files/{existing_file_id}?uploadType=resumable&fields=id,name,size"
         method = "PATCH"
@@ -923,20 +1264,32 @@ def _drive_start_resumable_session(
         method = "POST"
         meta_body = {"name": filename, "parents": [parent_id]}
 
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json; charset=utf-8",
-        "X-Upload-Content-Type": "application/octet-stream",
-        "User-Agent": "colabd/0.2",
-    }
-    if total is not None:
-        headers["X-Upload-Content-Length"] = str(total)
-    req = urllib.request.Request(url, data=json.dumps(meta_body).encode("utf-8"), headers=headers, method=method)
-    with _NO_REDIRECT_OPENER.open(req, timeout=45) as resp:
-        loc = resp.headers.get("Location") or resp.headers.get("location")
-        if not loc:
-            raise RuntimeError("Drive Resumable Upload 未返回 Location 上传会话地址")
-        return loc
+    cur_token = token
+    refreshed_401 = False
+    for _attempt in range(2):
+        extra_hdrs: Dict[str, str] = {
+            "Content-Type": "application/json; charset=utf-8",
+            "X-Upload-Content-Type": "application/octet-stream",
+        }
+        if total is not None:
+            extra_hdrs["X-Upload-Content-Length"] = str(total)
+        headers = _drive_api_headers(cur_token, extra=extra_hdrs)
+        req = urllib.request.Request(url, data=json.dumps(meta_body).encode("utf-8"), headers=headers, method=method)
+        try:
+            with _NO_REDIRECT_OPENER.open(req, timeout=45) as resp:
+                loc = resp.headers.get("Location") or resp.headers.get("location")
+                if not loc:
+                    raise RuntimeError("Drive Resumable Upload 未返回 Location 上传会话地址")
+                return loc, cur_token
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401 and not refreshed_401:
+                new_tok = _get_drive_api_token(force_refresh=True)
+                if new_tok:
+                    cur_token = new_tok
+                    refreshed_401 = True
+                    continue
+            raise
+    raise RuntimeError("Drive Resumable Upload 创建会话失败")
 
 
 def _drive_query_resumable_offset(token: str, upload_uri: str, total: Optional[int]) -> int:
@@ -944,11 +1297,13 @@ def _drive_query_resumable_offset(token: str, upload_uri: str, total: Optional[i
     req = urllib.request.Request(
         upload_uri,
         data=b"",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Length": "0",
-            "Content-Range": f"bytes */{total_str}",
-        },
+        headers=_drive_api_headers(
+            token,
+            extra={
+                "Content-Length": "0",
+                "Content-Range": f"bytes */{total_str}",
+            },
+        ),
         method="PUT",
     )
     try:
@@ -995,10 +1350,16 @@ def stream_hf_to_drive_api(
     folder_parts = rel_parts[:-1]
     remote_name = rel_parts[-1]
     parent_id = _drive_ensure_folder_path(token, folder_parts)
+    if _drive_token_cache["token"]:
+        token = str(_drive_token_cache["token"])
     existing = _drive_find_file(token, parent_id, remote_name)
+    if _drive_token_cache["token"]:
+        token = str(_drive_token_cache["token"])
     if existing and total is not None:
         try:
             if int(existing.get("size", -1)) == total and total > 0:
+                if DRIVE_MOUNT_ROOT.exists() and not dst.exists():
+                    _refresh_rclone_vfs("/".join(folder_parts))
                 log(
                     f"[DRIVE-API] 云盘已存在完整文件，原地复用跳过传输: "
                     f"{'/'.join(rel_parts)} ({total / (1024**3):.2f} GiB)"
@@ -1008,7 +1369,7 @@ def stream_hf_to_drive_api(
             pass
 
     existing_id = str(existing["id"]) if existing and existing.get("id") else None
-    upload_uri = _drive_start_resumable_session(token, parent_id, remote_name, total, existing_file_id=existing_id)
+    upload_uri, token = _drive_start_resumable_session(token, parent_id, remote_name, total, existing_file_id=existing_id)
 
     total_disp = f"{total / (1024**3):.2f} GiB" if total else "未知大小"
     log(f"[DRIVE-API] 开始 0 本地缓存流式直传至 Google Drive: {'/'.join(rel_parts)} ({total_disp})...")
@@ -1049,11 +1410,13 @@ def stream_hf_to_drive_api(
                 put_req = urllib.request.Request(
                     upload_uri,
                     data=chunk,
-                    headers={
-                        "Authorization": f"Bearer {token}",
-                        "Content-Length": str(chunk_len),
-                        "Content-Range": f"bytes {chunk_start}-{chunk_end}/{cr_total}",
-                    },
+                    headers=_drive_api_headers(
+                        token,
+                        extra={
+                            "Content-Length": str(chunk_len),
+                            "Content-Range": f"bytes {chunk_start}-{chunk_end}/{cr_total}",
+                        },
+                    ),
                     method="PUT",
                 )
                 try:
@@ -1138,7 +1501,9 @@ def stream_hf_to_drive_api(
         if int(resp_meta["size"]) != total:
             raise IOError(f"Drive API 服务端落盘字节数校验不一致 ({resp_meta['size']} != {total})")
 
-    # Wait briefly for FUSE mount metadata to reflect newly uploaded object
+    # Prompt rclone VFS cache refresh (if mounted via rclone) and wait briefly for FUSE mount visibility
+    if DRIVE_MOUNT_ROOT.exists():
+        _refresh_rclone_vfs("/".join(folder_parts))
     if DRIVE_MOUNT_ROOT.exists() and not dst.exists():
         deadline = time.time() + 15.0
         while time.time() < deadline:
@@ -1289,9 +1654,8 @@ def _download_hf_fuse_direct(repo: str, filename: str, dst: Path, optional: bool
 
 def download_hf_file(repo: str, filename: str, dst: Path, optional: bool = False) -> Optional[Path]:
     """Download a file from Hugging Face directly to its target storage (local NVMe or Google Drive)."""
-    dst.parent.mkdir(parents=True, exist_ok=True)
-
-    # Route Drive-bound targets through Direct-to-Drive channels (API streaming or FUSE + backpressure)
+    # Route Drive-bound targets through Direct-to-Drive channels BEFORE creating FUSE parent dirs
+    # (prevents duplicate same-named folders on Google Drive when Drive API creates folders concurrently).
     if _is_on_drive_mount(dst):
         if DRIVE_WRITE_MODE == "fuse":
             return _download_hf_fuse_direct(repo, filename, dst, optional=optional)
@@ -1300,11 +1664,13 @@ def download_hf_file(repo: str, filename: str, dst: Path, optional: bool = False
             return stream_hf_to_drive_api(repo, filename, dst, token=token, optional=optional)
         if DRIVE_WRITE_MODE == "api_stream":
             raise RuntimeError(
-                "当前已强制设置为 Drive API 流式直传 (DRIVE_WRITE_MODE=api_stream)，但远端未获取到 Drive API OAuth 令牌。"
-                "请先执行 'colab auth' 注入远端凭证，或将设置 [4] 切换为 auto / fuse。"
+                "当前已强制设置为 Drive API 流式直传 (DRIVE_WRITE_MODE=api_stream)，但远端未获取到有效 Drive API OAuth 令牌。"
+                "请先执行 'colab auth' 注入远端凭证（若用默认 OAuth 客户端需设置 DRIVE_QUOTA_PROJECT），或将设置 [4] 切换为 auto / fuse。"
             )
-        log("[DRIVE] 未检测到远端 Drive API 令牌，自动回退至 FUSE 顺序直写 + 本地水位背压模式。")
+        log("[DRIVE] 未检测到可用远端 Drive API 令牌，自动回退至 FUSE 顺序直写 + 本地水位背压模式。")
         return _download_hf_fuse_direct(repo, filename, dst, optional=optional)
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
 
     # Local NVMe fast path: skip if already present, else multi-threaded Range download
     if dst.exists() and not dst.is_symlink() and dst.stat().st_size > 0:

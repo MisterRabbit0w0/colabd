@@ -21,7 +21,7 @@ page_account_auth() {
     echo "  当前登录账号   : ${C_BOLD}$(format_account_label "$ACTIVE_ACCOUNT" "$COLAB_AUTH_MODE" "$AUTH_NOTE")${C_RESET}"
     echo "  当前认证状态   : $(format_auth_badge)"
     [[ -n "$AUTH_DETAIL" ]] && echo "  状态探测摘要   : ${AUTH_DETAIL}"
-    echo "  远端 GCP 授权  : 启动实例时自动执行 colab auth = $( [[ "$AUTO_GCP_AUTH" == "1" ]] && echo "${C_GREEN}开启${C_RESET}" || echo "关闭" )"
+    echo "  远端 GCP 授权  : 启动实例时自动执行 colab auth = $( [[ "$AUTO_GCP_AUTH" == "1" ]] && echo "${C_GREEN}开启${C_RESET}" || echo "关闭" ) | 云盘挂载: ${DRIVE_MOUNT_MODE}"
     echo ""
     echo "  ${C_BOLD}已登录账号列表${C_RESET} (* 当前激活，按邮箱唯一去重，独立隔离 sessions.json):"
     print_saved_accounts_table || true
@@ -600,7 +600,7 @@ page_settings() {
     echo "  9) HuggingFace Token: $(mask_secret "$HF_TOKEN") (受限/私有仓库必填)"
     echo "  10) API Key 与端口  : Key=$(mask_secret "$MAYA_API_KEY") | 端口=${MAYA_PORT} | 本地绑定=${LOCAL_BIND}"
     echo "  11) 上下文与界面开关: ${MAYA_CONTEXT} tok | 视觉=$( [[ "$NO_VISION" == "0" ]] && echo "开" || echo "关" ) | Web面板=$( [[ "$WEB_UI" == "1" ]] && echo "开" || echo "仅API" )"
-    echo "  12) Colab 账号与认证: 账号=${C_GREEN}${ACTIVE_ACCOUNT:-(未登录)}${C_RESET} | 模式=${C_GREEN}${COLAB_AUTH_MODE}${C_RESET} | 启动自动 colab auth=$( [[ "$AUTO_GCP_AUTH" == "1" ]] && echo "开启" || echo "关闭" )"
+    echo "  12) Colab 账号与认证: 账号=${C_GREEN}${ACTIVE_ACCOUNT:-(未登录)}${C_RESET} | 模式=${C_GREEN}${COLAB_AUTH_MODE}${C_RESET} | 自动GCP=${AUTO_GCP_AUTH} | 云盘挂载=${C_GREEN}${DRIVE_MOUNT_MODE}${C_RESET}"
     echo "  13) 恢复默认设置"
     echo "  0) 返回主菜单"
     echo "${C_CYAN}================================================================================${C_RESET}"
@@ -782,9 +782,11 @@ page_settings() {
         echo ""
         echo "  1) 切换默认认证策略为 oauth2 (Google OAuth 2.0 个人账号)"
         echo "  2) 切换默认认证策略为 adc (gcloud Application Default Credentials)"
-        echo "  3) 切换【启动实例时自动执行远端 colab auth】开关 (当前: $( [[ "$AUTO_GCP_AUTH" == "1" ]] && echo "开启" || echo "关闭" ))"
+        echo "  3) 切换【启动实例时自动执行远端 colab auth】开关 (当前: $( [[ "$AUTO_GCP_AUTH" == "1" ]] && echo "开启" || echo "关闭" )；纯本地模式建议关闭)"
         echo "  4) 打开完整【Colab 多账号切换 / 真登出 / 全局释放 / GCP 授权中心】"
-        read -r -p "选择编号 [1-4，默认 4]: " ca_idx
+        echo "  5) 切换云盘扩容挂载方式 (当前: ${DRIVE_MOUNT_MODE} — $(drive_mount_mode_desc "$DRIVE_MOUNT_MODE"))"
+        echo "  6) 配置 Drive API Quota Project (当前: ${DRIVE_QUOTA_PROJECT:-(未设置)}；默认客户端免验证用云盘时必填)"
+        read -r -p "选择编号 [1-6，默认 4]: " ca_idx
         case "${ca_idx:-4}" in
           1)
             if [[ "$COLAB_AUTH_MODE" != "oauth2" ]]; then
@@ -815,6 +817,39 @@ page_settings() {
             save_config
             ;;
           4) page_account_auth ;;
+          5)
+            echo ""
+            echo "选择云盘扩容挂载方式 (DRIVE_MOUNT_MODE):"
+            echo "  1) auto   : 免验证优先 (本地含完整 drive 权限时静默 rclone mount，否则回退 colab drivemount)"
+            echo "  2) rclone : 强制静默 rclone mount (零弹窗挂载，需本地账号含完整 drive 权限)"
+            echo "  3) colab  : 官方 colab drivemount (dfs_ephemeral 浏览器授权挂载 DriveFS)"
+            read -r -p "请选择 [1-3，回车保持 ${DRIVE_MOUNT_MODE}]: " dm_i
+            case "$dm_i" in
+              1) DRIVE_MOUNT_MODE="auto" ;;
+              2) DRIVE_MOUNT_MODE="rclone" ;;
+              3) DRIVE_MOUNT_MODE="colab" ;;
+            esac
+            save_config
+            ;;
+          6)
+            echo ""
+            echo "说明: 使用默认 Google Cloud SDK 客户端 (764086051850) 静默调用 drive.googleapis.com / rclone mount 时，"
+            echo "      Google 要求附带已启用 Google Drive API 的 GCP Quota Project (X-Goog-User-Project)。"
+            echo "      若你已配置自定义 Desktop OAuth 客户端 (~/.colab-cli-oauth-config.json) 可留空。"
+            read -r -p "输入 GCP Quota Project ID (留空保持不变，输入 CLEAR 清空) [当前: ${DRIVE_QUOTA_PROJECT:-(未设置)}]: " qp_in
+            if [[ "$qp_in" == "CLEAR" ]]; then
+              DRIVE_QUOTA_PROJECT=""
+              save_config
+            elif [[ -n "$qp_in" ]]; then
+              if [[ "$qp_in" =~ ^[A-Za-z0-9._:-]+$ ]]; then
+                DRIVE_QUOTA_PROJECT="$qp_in"
+                save_config
+              else
+                echo "${C_RED}[忽略] Quota Project ID '${qp_in}' 含非法字符。${C_RESET}"
+                sleep 1
+              fi
+            fi
+            ;;
         esac
         ;;
       13)

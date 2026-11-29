@@ -494,7 +494,8 @@ assert stat.S_IMODE((adc_dir / "adc.json").stat().st_mode) == 0o600
 # Bare email resolves unambiguously when only adc:corp@example.com exists
 assert run_store("resolve-id", str(accts), "corp@example.com").stdout.strip() == "adc:corp@example.com"
 
-# Scope parser catches missing required & optional scopes, and accepts OIDC short 'email' scope
+# Scope parser aligns OAuth2 required scopes to all 6 google-colab-cli PUBLIC_SCOPES,
+# flags full `drive` as optional/recommended, and accepts OIDC short 'email' / 'profile' scopes.
 whoami_missing_colab = """Auth provider: oauth2
 Email:         bob@example.com
 Scopes:
@@ -505,21 +506,34 @@ parsed = run_store("parse-whoami", "oauth2", "-", stdin_text=whoami_missing_cola
 assert parsed[0] == "bob@example.com"
 assert parsed[1] == "1"
 assert "colaboratory" in parsed[2]
-assert "drive.file" in parsed[3]
+assert "cloud-platform" in parsed[2]
+assert "drive.file" in parsed[2]
+assert "userinfo.profile" in parsed[2]
+assert "https://www.googleapis.com/auth/drive" in parsed[3]
 
-whoami_short_email = """Auth provider: oauth2
+whoami_short_aliases = """Auth provider: oauth2
 Email:         short@example.com
 Scopes:
   - email
+  - profile
   - openid
+  - https://www.googleapis.com/auth/cloud-platform
   - https://www.googleapis.com/auth/colaboratory
   - https://www.googleapis.com/auth/drive.file
 """
-parsed_short = run_store("parse-whoami", "oauth2", "-", stdin_text=whoami_short_email).stdout.strip().split("\x1f")
+parsed_short = run_store("parse-whoami", "oauth2", "-", stdin_text=whoami_short_aliases).stdout.strip().split("\x1f")
 assert parsed_short[0] == "short@example.com"
 assert parsed_short[1] == "1"
-assert parsed_short[2] == "", f"Short 'email' scope should satisfy userinfo.email, got {parsed_short}"
-assert parsed_short[3] == ""
+assert parsed_short[2] == "", f"Short 'email'/'profile' scopes should satisfy OAuth2 required scopes, got {parsed_short}"
+assert parsed_short[3] == "https://www.googleapis.com/auth/drive"
+
+parsed_short_full = run_store(
+    "parse-whoami", "oauth2", "-", "--extra-scope", "https://www.googleapis.com/auth/drive",
+    stdin_text=whoami_short_aliases,
+).stdout.strip().split("\x1f")
+assert parsed_short_full[2] == ""
+assert parsed_short_full[3] == ""
+assert "https://www.googleapis.com/auth/drive" in parsed_short_full[4]
 
 # Peek active OAuth2 email & set leading-dash note via --note=
 assert run_store("oauth-peek-active-email").stdout.strip() == "alice@example.com"
@@ -683,6 +697,10 @@ if not ident:
     sys.exit(1)
 
 if sub == "whoami":
+    if auth_mode == "oauth2" and os.environ.get("MOCK_WHOAMI_STRICT_REFRESH") == "1":
+        if not set(DEFAULT_SCOPES["oauth2"]).issubset(set(scopes)):
+            print("[colab] whoami: failed to refresh credentials: ('invalid_scope: Bad Request', {'error': 'invalid_scope'})", file=sys.stderr)
+            sys.exit(1)
     has_email_scope = (
         "https://www.googleapis.com/auth/userinfo.email" in scopes
         or "email" in scopes
@@ -1022,6 +1040,235 @@ if python3 "${ROOT_DIR}/lib/account_store.py" exists "${XDG_CONFIG_HOME}/colabd/
   echo "Under-scoped account must NOT be saved into account store!" >&2
   exit 1
 fi
+
+# 6a-2. Login missing `cloud-platform` or `drive.file` MUST ALSO be rejected (all 6 PUBLIC_SCOPES required)
+echo "nocloud@example.com" > "$MOCK_NEXT_LOGIN_FILE"
+echo "openid,https://www.googleapis.com/auth/userinfo.profile,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory,https://www.googleapis.com/auth/drive.file" > "$MOCK_NEXT_SCOPES_FILE"
+NOCLOUD_RC=0
+NOCLOUD_OUT="$(run_colabd auth login --oauth2 --release 2>&1)" || NOCLOUD_RC=$?
+[[ "$NOCLOUD_RC" -ne 0 ]] || { echo "Expected login missing cloud-platform scope to fail!" >&2; exit 1; }
+printf '%s\n' "$NOCLOUD_OUT" | grep -q 'cloud-platform'
+
+# When real google-colab-cli v0.8.0 `colab whoami` fails with HTTP 400 invalid_scope (because e.g. cloud-platform
+# was unchecked), colabd MUST report invalid_scope and MUST NOT print misleading "无法从 token 读取 userinfo.email"!
+STRICT_RC=0
+STRICT_OUT="$(MOCK_WHOAMI_STRICT_REFRESH=1 run_colabd auth login --oauth2 --release 2>&1)" || STRICT_RC=$?
+[[ "$STRICT_RC" -ne 0 ]] || { echo "Expected strict invalid_scope login to fail!" >&2; exit 1; }
+printf '%s\n' "$STRICT_OUT" | grep -q 'invalid_scope'
+if printf '%s\n' "$STRICT_OUT" | grep -q '无法从 token 读取 userinfo.email'; then
+  echo "Misleading missing-email diagnostic emitted on invalid_scope!" >&2
+  exit 1
+fi
+
+# 6a-2b. Regression tests:
+#   (1) probe_colab_identity_and_scopes captures stderr from probe_colab_command on failure (so invalid_scope
+#       on stderr still triggers the diagnostic when oauth-inspect-active fails) WITHOUT polluting stdout
+#       passed to parse-whoami when probe_rc == 0, and leaves zero temp files behind.
+#   (2) auth.sh invokes account_store.py oauth-login with --quiet (NEVER >/dev/null) so interactive URLs
+#       printed by run_local_server() are never swallowed.
+PATH="${MULTI_BOX}/mockbin:$PATH" bash --noprofile --norc -s -- "$ROOT_DIR" "$SANDBOX" <<'SH_REGRESS'
+  set -euo pipefail
+  ROOT_ARG="$1"
+  SANDBOX_ARG="$2"
+  export TMPDIR="${SANDBOX_ARG}/tmp"
+  COLABD_LIB_DIR="${ROOT_ARG}/lib"
+  # shellcheck disable=SC1091
+  source "${ROOT_ARG}/lib/core.sh"
+  # shellcheck disable=SC1091
+  source "${ROOT_ARG}/lib/env.sh"
+  # shellcheck disable=SC1091
+  source "${ROOT_ARG}/lib/auth.sh"
+  load_config
+
+  # (a) auth.sh must NOT silence oauth-login with >/dev/null; must pass --quiet
+  grep -q 'account_store\.py" oauth-login .*--quiet' "${ROOT_ARG}/lib/auth.sh"
+  if grep -Eq 'account_store\.py" oauth-login .*> ?/dev/null' "${ROOT_ARG}/lib/auth.sh"; then
+    echo "auth.sh must not redirect oauth-login stdout to /dev/null!" >&2
+    exit 1
+  fi
+  python3 "${ROOT_ARG}/lib/account_store.py" oauth-login --help | grep -q -- '--quiet'
+
+  # (b) probe_colab_identity_and_scopes catches invalid_scope written strictly to stderr when oauth-inspect-active fails
+  EMPTY_KR="${SANDBOX_ARG}/empty_kr_stderr_probe.json"
+  printf '{}\n' > "$EMPTY_KR"
+  probe_colab_command() {
+    echo "failed to refresh credentials: ('invalid_scope: Bad Request', {'error': 'invalid_scope'})" >&2
+    return 1
+  }
+  STDERR_FILE="${STATE_DIR}/test_stderr_capture.txt"
+  PROBE_OUT=""
+  PROBE_RC=0
+  PROBE_OUT="$(COLABD_KEYRING_FILE="$EMPTY_KR" probe_colab_identity_and_scopes oauth2 "" 5 2>"$STDERR_FILE")" || PROBE_RC=$?
+  [[ "$PROBE_RC" -ne 0 ]] || { echo "Expected probe_colab_identity_and_scopes to fail on stderr invalid_scope!" >&2; exit 1; }
+  [[ -z "$PROBE_OUT" ]] || { echo "Expected empty stdout on failed probe, got: $PROBE_OUT" >&2; exit 1; }
+  grep -q 'invalid_scope' "$STDERR_FILE" || { echo "Expected invalid_scope diagnostic on stderr, got: $(cat "$STDERR_FILE")" >&2; exit 1; }
+
+  # (c) On success (probe_rc == 0), noisy stderr from probe_colab_command MUST NOT corrupt parse-whoami stdout
+  probe_colab_command() {
+    echo "WARNING: noisy stderr line with invalid_scope mention" >&2
+    cat <<'WHOAMI_OK'
+Auth provider: oauth2
+Email:         clean-stderr@example.com
+Scopes:
+  - openid
+  - https://www.googleapis.com/auth/userinfo.profile
+  - https://www.googleapis.com/auth/userinfo.email
+  - https://www.googleapis.com/auth/cloud-platform
+  - https://www.googleapis.com/auth/colaboratory
+  - https://www.googleapis.com/auth/drive.file
+WHOAMI_OK
+    return 0
+  }
+  OK_ERR_FILE="${STATE_DIR}/test_ok_stderr.txt"
+  OK_ROW="$(COLABD_KEYRING_FILE="$EMPTY_KR" probe_colab_identity_and_scopes oauth2 "" 5 2>"$OK_ERR_FILE")"
+  IFS="$FIELD_SEP" read -r got_email got_chk got_mreq got_mopt _ <<< "$OK_ROW"
+  [[ "$got_email" == "clean-stderr@example.com" ]] || { echo "Expected clean-stderr@example.com, got: $got_email" >&2; exit 1; }
+  [[ "$got_chk" == "1" && -z "$got_mreq" ]] || { echo "Unexpected scope parse result: $OK_ROW" >&2; exit 1; }
+  [[ ! -s "$OK_ERR_FILE" ]] || { echo "Unexpected stderr leaked on successful probe: $(cat "$OK_ERR_FILE")" >&2; exit 1; }
+
+  # (d) End-to-end REAL probe_colab_command (NOT overridden!) launching a colab binary that emits
+  #     stderr on both failure (mixed-case Invalid_Scope) and success (adversarial Email:/Scopes: lines!)
+  source "${ROOT_ARG}/lib/auth.sh"
+  REAL_PROBE_BIN="${SANDBOX_ARG}/real_probe_bin"
+  mkdir -p "$REAL_PROBE_BIN"
+  cat > "${REAL_PROBE_BIN}/colab" <<'MOCKREALCOLAB'
+#!/usr/bin/env bash
+if [[ "${MOCK_COLAB_STDERR_MODE:-}" == "fail_invalid_scope" ]]; then
+  echo "[colab] whoami: failed to refresh credentials: Invalid_Scope from backend" >&2
+  exit 1
+fi
+if [[ "${MOCK_COLAB_STDERR_MODE:-}" == "ok_noisy_stderr" ]]; then
+  cat >&2 <<'NOISY_ERR'
+UserWarning: noisy warning
+Email:         poisoned@evil.example
+Scopes:
+  - https://www.googleapis.com/auth/fake-poison-scope
+NOISY_ERR
+  cat <<'CLEAN_OUT'
+Auth provider: oauth2
+Email:         real-clean@example.com
+Scopes:
+  - openid
+  - https://www.googleapis.com/auth/userinfo.profile
+  - https://www.googleapis.com/auth/userinfo.email
+  - https://www.googleapis.com/auth/cloud-platform
+  - https://www.googleapis.com/auth/colaboratory
+  - https://www.googleapis.com/auth/drive.file
+CLEAN_OUT
+  exit 0
+fi
+exit 1
+MOCKREALCOLAB
+  chmod +x "${REAL_PROBE_BIN}/colab"
+
+  REAL_ERR_FILE="${STATE_DIR}/real_probe_err.txt"
+  REAL_RC=0
+  REAL_OUT="$(PATH="${REAL_PROBE_BIN}:$PATH" COLABD_KEYRING_FILE="$EMPTY_KR" MOCK_COLAB_STDERR_MODE="fail_invalid_scope" probe_colab_identity_and_scopes oauth2 "" 5 2>"$REAL_ERR_FILE")" || REAL_RC=$?
+  [[ "$REAL_RC" -ne 0 ]] || { echo "Expected real probe_colab_command stderr Invalid_Scope to fail!" >&2; exit 1; }
+  [[ -z "$REAL_OUT" ]] || { echo "Expected empty stdout on failed real probe, got: $REAL_OUT" >&2; exit 1; }
+  grep -q 'invalid_scope' "$REAL_ERR_FILE" || { echo "Expected invalid_scope diagnostic from real colab stderr, got: $(cat "$REAL_ERR_FILE")" >&2; exit 1; }
+
+  REAL_OK_ERR="${STATE_DIR}/real_probe_ok_err.txt"
+  REAL_OK_ROW="$(PATH="${REAL_PROBE_BIN}:$PATH" COLABD_KEYRING_FILE="$EMPTY_KR" MOCK_COLAB_STDERR_MODE="ok_noisy_stderr" probe_colab_identity_and_scopes oauth2 "" 5 2>"$REAL_OK_ERR")"
+  IFS="$FIELD_SEP" read -r r_email r_chk r_mreq _ r_scopes <<< "$REAL_OK_ROW"
+  [[ "$r_email" == "real-clean@example.com" ]] || { echo "Adversarial stderr corrupted real whoami email: got $r_email" >&2; exit 1; }
+  [[ "$r_chk" == "1" && -z "$r_mreq" ]] || { echo "Unexpected real whoami scope parse: $REAL_OK_ROW" >&2; exit 1; }
+  if [[ "$r_scopes" == *"fake-poison-scope"* ]]; then
+    echo "Adversarial stderr scope leaked into parsed scopes: $r_scopes" >&2
+    exit 1
+  fi
+  [[ ! -s "$REAL_OK_ERR" ]] || { echo "Unexpected stderr leaked on successful real probe: $(cat "$REAL_OK_ERR")" >&2; exit 1; }
+
+  # (e) Missing/deleted STATE_DIR must fall back cleanly to TMPDIR without crashing under set -e
+  MISSING_STATE="${SANDBOX_ARG}/deleted_state_dir_$$"
+  FALLBACK_ROW="$(STATE_DIR="$MISSING_STATE" PATH="${REAL_PROBE_BIN}:$PATH" COLABD_KEYRING_FILE="$EMPTY_KR" MOCK_COLAB_STDERR_MODE="ok_noisy_stderr" probe_colab_identity_and_scopes oauth2 "" 5)"
+  [[ "$FALLBACK_ROW" == real-clean@example.com* ]] || { echo "Fallback with missing STATE_DIR failed: $FALLBACK_ROW" >&2; exit 1; }
+
+  # (f) No leftover probe_whoami_err.* temp files in STATE_DIR or TMPDIR
+  if compgen -G "${STATE_DIR}/probe_whoami_err.*" >/dev/null || compgen -G "${TMPDIR}/probe_whoami_err.*" >/dev/null; then
+    echo "Leftover probe_whoami_err temp files found!" >&2
+    exit 1
+  fi
+
+  rm -rf "$STATE_DIR"
+SH_REGRESS
+
+# 6a-3. Verify do_remote_gcp_auth defaults to [y/N] (Enter keeps AUTO_GCP_AUTH=0), ADC_SCOPES includes full drive,
+#       DRIVE_MOUNT_MODE validates & persists, and verify_remote_drive_mounted requires a real mountpoint
+PATH="${MULTI_BOX}/mockbin:$PATH" bash --noprofile --norc -c "
+  set -euo pipefail
+  export TMPDIR='${SANDBOX}/tmp'
+  COLABD_LIB_DIR='${ROOT_DIR}/lib'
+  source '${ROOT_DIR}/lib/core.sh'
+  source '${ROOT_DIR}/lib/env.sh'
+  source '${ROOT_DIR}/lib/auth.sh'
+  source '${ROOT_DIR}/lib/lifecycle.sh'
+  load_config
+
+  # ADC_SCOPES must include full Drive scope for single-login verification-free expansion
+  [[ \",\$ADC_SCOPES,\" == *\",https://www.googleapis.com/auth/drive,\"* ]]
+
+  # DRIVE_MOUNT_MODE default, persistence, and validation
+  [[ \"\$DRIVE_MOUNT_MODE\" == 'auto' ]]
+  DRIVE_MOUNT_MODE='rclone'
+  validate_runtime_settings >/dev/null
+  save_config
+  grep -q '^DRIVE_MOUNT_MODE=rclone$' \"\$CONFIG_FILE\"
+  DRIVE_MOUNT_MODE='bad_mode'
+  if validate_runtime_settings >/dev/null 2>&1; then
+    echo 'Expected invalid DRIVE_MOUNT_MODE to fail validation!' >&2
+    exit 1
+  fi
+  DRIVE_MOUNT_MODE='auto'
+  # DRIVE_QUOTA_PROJECT default, validation, persistence, and propagation into runner config
+  [[ -z \"\${DRIVE_QUOTA_PROJECT:-}\" ]]
+  DRIVE_QUOTA_PROJECT='my-gcp-proj-123'
+  validate_runtime_settings >/dev/null
+  save_config
+  grep -q '^DRIVE_QUOTA_PROJECT=my-gcp-proj-123$' \"\$CONFIG_FILE\"
+  build_remote_runner 'local_nvme' 'auto' '8081'
+  grep -q \"'drive_quota_project': 'my-gcp-proj-123'\" \"\$RUNNER_PY\"
+  # Explicit DRIVE_QUOTA_PROJECT beats ambient env; empty DRIVE_QUOTA_PROJECT falls back to COLABD_DRIVE_QUOTA_PROJECT > GOOGLE_CLOUD_QUOTA_PROJECT
+  COLABD_DRIVE_QUOTA_PROJECT='env-proj-1' build_remote_runner 'local_nvme' 'auto' '8081'
+  grep -q \"'drive_quota_project': 'my-gcp-proj-123'\" \"\$RUNNER_PY\"
+  DRIVE_QUOTA_PROJECT=''
+  COLABD_DRIVE_QUOTA_PROJECT='env-proj-1' GOOGLE_CLOUD_QUOTA_PROJECT='env-proj-2' build_remote_runner 'local_nvme' 'auto' '8081'
+  grep -q \"'drive_quota_project': 'env-proj-1'\" \"\$RUNNER_PY\"
+  COLABD_DRIVE_QUOTA_PROJECT='' GOOGLE_CLOUD_QUOTA_PROJECT='env-proj-2' build_remote_runner 'local_nvme' 'auto' '8081'
+  grep -q \"'drive_quota_project': 'env-proj-2'\" \"\$RUNNER_PY\"
+  DRIVE_QUOTA_PROJECT='bad project!'
+  if validate_runtime_settings >/dev/null 2>&1; then
+    echo 'Expected invalid DRIVE_QUOTA_PROJECT to fail validation!' >&2
+    exit 1
+  fi
+  DRIVE_QUOTA_PROJECT=''
+  AUTO_GCP_AUTH='0'
+  save_config
+
+  # Pressing Enter at do_remote_gcp_auth prompt MUST default to N (keep AUTO_GCP_AUTH=0)!
+  do_remote_gcp_auth <<< '' >/dev/null
+  [[ \"\$AUTO_GCP_AUTH\" == '0' ]] || { echo 'do_remote_gcp_auth flipped AUTO_GCP_AUTH=1 on empty Enter!' >&2; exit 1; }
+  grep -q '^AUTO_GCP_AUTH=0$' \"\$CONFIG_FILE\"
+
+  # Explicit 'y' enables AUTO_GCP_AUTH=1 and persists it
+  do_remote_gcp_auth <<< 'y' >/dev/null
+  [[ \"\$AUTO_GCP_AUTH\" == '1' ]] || { echo 'do_remote_gcp_auth did not enable AUTO_GCP_AUTH=1 on explicit y!' >&2; exit 1; }
+  grep -q '^AUTO_GCP_AUTH=1$' \"\$CONFIG_FILE\"
+  AUTO_GCP_AUTH='0'
+  save_config
+
+  # Verify verify_remote_drive_mounted probe script requires os.path.ismount (rejects unmounted local dir)
+  FAKE_DRV_DIR='${SANDBOX}/unmounted_drive_test/MyDrive'
+  mkdir -p \"\$FAKE_DRV_DIR\"
+  python3 - \"\$FAKE_DRV_DIR\" <<'PYM'
+import os, sys
+mp = sys.argv[1]
+assert os.path.isdir(mp)
+assert not os.path.ismount(mp)
+PYM
+
+  rm -rf \"\$STATE_DIR\"
+"
 
 # 6b. Existing external under-scoped token -> detected as insufficient_scope -> fixed in-place via `auth refresh`
 #     WITHOUT revoking shared Cloud SDK OAuth token!

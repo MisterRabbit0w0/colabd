@@ -84,9 +84,17 @@ colabd
 
 | 云盘直落通道 (`DRIVE_WRITE_MODE`) | 需要云盘扩容时的直落写入方式 |
 | :--- | :--- |
-| `auto` | 智能双通道：远端有 `colab auth` 凭证时优先走 **Drive REST API v3 流式直传（0 本地写缓存、HTTP 200 真落盘）**；否则自动回退 FUSE 顺序直写 + 本地根盘水位背压与退出前刷盘 |
-| `api_stream` | 强制走 Drive REST API v3 零本地缓存流式直传（启动扩容时自动触发 `colab auth`） |
-| `fuse` | 纯 FUSE 顺序直写 `/content/drive` + 本地根盘水位背压暂停与退出前刷盘（无需 `colab auth`） |
+| `auto` | 智能双通道：优先从单次 CLI 登录凭证静默注入 Drive API 凭证并走 **Drive REST API v3 流式直传（0 本地写缓存、HTTP 200 真落盘）**；不可用时自动回退 FUSE 顺序直写 + 本地根盘水位背压与退出前刷盘 |
+| `api_stream` | 强制走 Drive REST API v3 零本地缓存流式直传（优先静默免验证注入凭证，本地缺少完整 `drive` 权限时回退交互授权） |
+| `fuse` | 纯 FUSE 顺序直写 `/content/drive` + 本地根盘水位背压暂停与退出前刷盘 |
+
+| 云盘挂载方式 (`DRIVE_MOUNT_MODE`) | 需要云盘扩容时挂载 `/content/drive/MyDrive` 的方式 |
+| :--- | :--- |
+| `auto` | 免验证优先：本地单次登录具备可用完整 `drive` 权限时，通过静默注入的 OAuth 凭证启动远端 `rclone mount`（0 弹窗验证）；否则自动回退官方 `colab drivemount` |
+| `rclone` | 强制静默 `rclone mount`（零交互弹窗，要求本地账号已通过 `colabd auth login` / `refresh` 授予完整 `drive` 权限） |
+| `colab` | 使用官方 `colab drivemount`（`dfs_ephemeral` 浏览器授权挂载 DriveFS） |
+
+> **云盘零弹窗免验证说明：** 使用 `google-colab-cli` 默认 Cloud SDK 客户端 (`764086051850-...`) 调用 `drive.googleapis.com` 时，Google 服务端要求附带 `X-Goog-User-Project` 配额项目头。若需云盘扩容全程免验证，只需在设置 `[12] -> [6]` 配置一个已启用 Google Drive API 的免费 GCP 项目 ID (`DRIVE_QUOTA_PROJECT`)，或将自建 Desktop OAuth 客户端 JSON 放至 `~/.colab-cli-oauth-config.json`。纯本地高速盘模式 (`STORAGE_MODE=local_nvme`) 无需任何云盘或 GCP 配置。
 
 ## 命令行子命令
 

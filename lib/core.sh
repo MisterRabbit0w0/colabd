@@ -38,7 +38,7 @@ AUTH_NOTE=""
 AUTH_MISSING_REQ_SCOPES=""
 AUTH_MISSING_OPT_SCOPES=""
 
-ADC_SCOPES="openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory"
+ADC_SCOPES="openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory,https://www.googleapis.com/auth/drive"
 FIELD_SEP=$'\037'
 
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
@@ -85,6 +85,8 @@ reset_defaults() {
   STORAGE_MODE="auto"                          # auto | nvme_engram | drive_engram | drive_full | local_nvme
   HF_DOWNLOAD_CONCURRENCY="8"                  # 1..16 concurrent HTTP Range workers for local NVMe HF downloads
   DRIVE_WRITE_MODE="auto"                      # auto | api_stream | fuse (Direct-to-Drive write transport)
+  DRIVE_MOUNT_MODE="auto"                      # auto | rclone | colab (Google Drive mount backend)
+  DRIVE_QUOTA_PROJECT=""                       # Optional GCP quota project ID (X-Goog-User-Project for default 764086051850 client)
   EXPERT_RAM_POLICY="auto"                     # auto | force_ram | allow_disk
 
   CUSTOM_MODELS_DIR="/content/maya-models"
@@ -131,6 +133,8 @@ save_config() {
       printf 'STORAGE_MODE=%q\n' "$STORAGE_MODE"
       printf 'HF_DOWNLOAD_CONCURRENCY=%q\n' "$HF_DOWNLOAD_CONCURRENCY"
       printf 'DRIVE_WRITE_MODE=%q\n' "$DRIVE_WRITE_MODE"
+      printf 'DRIVE_MOUNT_MODE=%q\n' "$DRIVE_MOUNT_MODE"
+      printf 'DRIVE_QUOTA_PROJECT=%q\n' "$DRIVE_QUOTA_PROJECT"
       printf 'EXPERT_RAM_POLICY=%q\n' "$EXPERT_RAM_POLICY"
       printf 'CUSTOM_MODELS_DIR=%q\n' "$CUSTOM_MODELS_DIR"
       printf 'DRIVE_CACHE_DIR=%q\n' "$DRIVE_CACHE_DIR"
@@ -168,6 +172,10 @@ load_config() {
     case "${DRIVE_WRITE_MODE:-auto}" in
       auto|api_stream|fuse) ;;
       *) DRIVE_WRITE_MODE="auto" ;;
+    esac
+    case "${DRIVE_MOUNT_MODE:-auto}" in
+      auto|rclone|colab) ;;
+      *) DRIVE_MOUNT_MODE="auto" ;;
     esac
     if [[ ! "${HF_DOWNLOAD_CONCURRENCY:-8}" =~ ^[0-9]+$ || "${HF_DOWNLOAD_CONCURRENCY:-8}" -lt 1 || "${HF_DOWNLOAD_CONCURRENCY:-8}" -gt 16 ]]; then
       HF_DOWNLOAD_CONCURRENCY="8"
@@ -235,6 +243,76 @@ colab_adc_credentials_path() {
   return 0
 }
 
+resolve_colab_vm_auth_python() {
+  local colab_bin="${1:-}"
+  if [[ -z "$colab_bin" ]]; then
+    colab_bin="$(resolve_colab_bin 2>/dev/null || true)"
+  fi
+  [[ -z "$colab_bin" || ! -f "$colab_bin" || ! -f "${COLABD_LIB_DIR}/colab_vm_auth.py" ]] && return 1
+  grep -q 'colab_cli' "$colab_bin" 2>/dev/null || return 1
+
+  local colab_dir=""
+  colab_dir="$(dirname "$colab_bin")"
+  if [[ -x "${colab_dir}/python" ]] && "${colab_dir}/python" -c "import colab_cli" >/dev/null 2>&1; then
+    echo "${colab_dir}/python"
+    return 0
+  elif [[ -x "${colab_dir}/python3" ]] && "${colab_dir}/python3" -c "import colab_cli" >/dev/null 2>&1; then
+    echo "${colab_dir}/python3"
+    return 0
+  fi
+
+  local shebang_py=""
+  shebang_py="$(resolve_colab_python "$colab_bin" 2>/dev/null || true)"
+  if [[ -n "$shebang_py" && -x "$shebang_py" ]] && "$shebang_py" -c "import colab_cli" >/dev/null 2>&1; then
+    echo "$shebang_py"
+    return 0
+  fi
+  return 1
+}
+
+_run_colab_vm_auth() {
+  local auth_mode="$1"
+  local acct="$2"
+  shift 2
+
+  local colab_bin=""
+  colab_bin="$(resolve_colab_bin 2>/dev/null || true)"
+  local vm_auth_py=""
+  if ! vm_auth_py="$(resolve_colab_vm_auth_python "$colab_bin" 2>/dev/null)"; then
+    return 127
+  fi
+
+  local sess_cfg=""
+  if [[ -n "$acct" ]]; then
+    sess_cfg="$(colab_session_config_path "$acct")"
+  elif [[ "$COLAB_CLI_CONFIG_DIR" != "$HOME/.config/colab-cli" ]]; then
+    sess_cfg="${COLAB_CLI_CONFIG_DIR}/sessions.json"
+  fi
+
+  local adc_override=""
+  if [[ "$auth_mode" == "adc" && -n "$acct" ]]; then
+    adc_override="$(colab_adc_credentials_path "$acct" 2>/dev/null || true)"
+    [[ -z "$adc_override" ]] && return 4
+  fi
+
+  local subcmd="$1"
+  shift
+  local vm_args=("$subcmd" --auth "$auth_mode")
+  [[ -n "$sess_cfg" ]] && vm_args+=(--config "$sess_cfg")
+  vm_args+=("$@")
+
+  if [[ -n "$adc_override" ]]; then
+    COLAB_CLI_CONFIG_DIR="$COLAB_CLI_CONFIG_DIR" \
+      COLABD_DRIVE_QUOTA_PROJECT="${DRIVE_QUOTA_PROJECT:-${COLABD_DRIVE_QUOTA_PROJECT:-}}" \
+      GOOGLE_APPLICATION_CREDENTIALS="$adc_override" \
+      "$vm_auth_py" "${COLABD_LIB_DIR}/colab_vm_auth.py" "${vm_args[@]}"
+  else
+    COLAB_CLI_CONFIG_DIR="$COLAB_CLI_CONFIG_DIR" \
+      COLABD_DRIVE_QUOTA_PROJECT="${DRIVE_QUOTA_PROJECT:-${COLABD_DRIVE_QUOTA_PROJECT:-}}" \
+      "$vm_auth_py" "${COLABD_LIB_DIR}/colab_vm_auth.py" "${vm_args[@]}"
+  fi
+}
+
 colab_cli_for() {
   local auth_mode="$1"
   local acct="$2"
@@ -264,27 +342,13 @@ colab_cli_for() {
     fi
   fi
 
-  # Work around google-colab-cli v0.8.0's broken `colab auth` stdin_hook (dumps raw input_request dict & hangs)
-  # by dispatching `colab_cli auth` through lib/colab_vm_auth.py whenever colab_cli is importable beside colab_bin.
-  if [[ "${1:-}" == "auth" && "${COLABD_USE_NATIVE_COLAB_AUTH:-0}" != "1" && -f "${COLABD_LIB_DIR}/colab_vm_auth.py" ]]; then
+  # Dispatch `colab_cli auth` through lib/colab_vm_auth.py (supports silent provisioning from single local login
+  # and works around google-colab-cli v0.8.0's broken `colab auth` stdin_hook).
+  if [[ "${1:-}" == "auth" && "${COLABD_USE_NATIVE_COLAB_AUTH:-0}" != "1" ]]; then
     local vm_auth_py=""
-    local colab_dir=""
-    colab_dir="$(dirname "$colab_bin")"
-    if [[ -x "${colab_dir}/python" ]] && "${colab_dir}/python" -c "import colab_cli" >/dev/null 2>&1; then
-      vm_auth_py="${colab_dir}/python"
-    elif [[ -x "${colab_dir}/python3" ]] && "${colab_dir}/python3" -c "import colab_cli" >/dev/null 2>&1; then
-      vm_auth_py="${colab_dir}/python3"
-    fi
-    if [[ -n "$vm_auth_py" ]]; then
+    if vm_auth_py="$(resolve_colab_vm_auth_python "$colab_bin" 2>/dev/null)"; then
       shift
-      local vm_args=(auth --auth "$auth_mode")
-      [[ -n "$sess_cfg" ]] && vm_args+=(--config "$sess_cfg")
-      vm_args+=("$@")
-      if [[ -n "$adc_override" ]]; then
-        GOOGLE_APPLICATION_CREDENTIALS="$adc_override" "$vm_auth_py" "${COLABD_LIB_DIR}/colab_vm_auth.py" "${vm_args[@]}"
-      else
-        "$vm_auth_py" "${COLABD_LIB_DIR}/colab_vm_auth.py" "${vm_args[@]}"
-      fi
+      _run_colab_vm_auth "$auth_mode" "$acct" auth "$@"
       return $?
     fi
   fi
@@ -306,41 +370,19 @@ colab_cli() {
 
 colab_vm_drive_auth_ready() {
   local sess="$1"
-  local colab_bin=""
-  colab_bin="$(resolve_colab_bin 2>/dev/null || true)"
-  [[ -z "$colab_bin" || ! -f "${COLABD_LIB_DIR}/colab_vm_auth.py" ]] && return 1
+  _run_colab_vm_auth "$COLAB_AUTH_MODE" "$ACTIVE_ACCOUNT" check -s "$sess" >/dev/null 2>&1
+}
 
-  local vm_auth_py=""
-  local colab_dir=""
-  colab_dir="$(dirname "$colab_bin")"
-  if [[ -x "${colab_dir}/python" ]] && "${colab_dir}/python" -c "import colab_cli" >/dev/null 2>&1; then
-    vm_auth_py="${colab_dir}/python"
-  elif [[ -x "${colab_dir}/python3" ]] && "${colab_dir}/python3" -c "import colab_cli" >/dev/null 2>&1; then
-    vm_auth_py="${colab_dir}/python3"
-  else
-    return 1
-  fi
+colab_vm_provision_drive_auth() {
+  local sess="$1"
+  shift
+  _run_colab_vm_auth "$COLAB_AUTH_MODE" "$ACTIVE_ACCOUNT" provision -s "$sess" "$@"
+}
 
-  local sess_cfg=""
-  if [[ -n "$ACTIVE_ACCOUNT" ]]; then
-    sess_cfg="$(colab_session_config_path "$ACTIVE_ACCOUNT")"
-  elif [[ "$COLAB_CLI_CONFIG_DIR" != "$HOME/.config/colab-cli" ]]; then
-    sess_cfg="${COLAB_CLI_CONFIG_DIR}/sessions.json"
-  fi
-
-  local adc_override=""
-  if [[ "$COLAB_AUTH_MODE" == "adc" && -n "$ACTIVE_ACCOUNT" ]]; then
-    adc_override="$(colab_adc_credentials_path "$ACTIVE_ACCOUNT" 2>/dev/null || true)"
-    [[ -z "$adc_override" ]] && return 1
-  fi
-
-  local vm_args=(check --auth "$COLAB_AUTH_MODE" -s "$sess")
-  [[ -n "$sess_cfg" ]] && vm_args+=(--config "$sess_cfg")
-  if [[ -n "$adc_override" ]]; then
-    GOOGLE_APPLICATION_CREDENTIALS="$adc_override" "$vm_auth_py" "${COLABD_LIB_DIR}/colab_vm_auth.py" "${vm_args[@]}" >/dev/null 2>&1
-  else
-    "$vm_auth_py" "${COLABD_LIB_DIR}/colab_vm_auth.py" "${vm_args[@]}" >/dev/null 2>&1
-  fi
+colab_vm_mount_drive_rclone() {
+  local sess="$1"
+  shift
+  _run_colab_vm_auth "$COLAB_AUTH_MODE" "$ACTIVE_ACCOUNT" mount-drive -s "$sess" "$@"
 }
 
 format_account_label() {
@@ -512,10 +554,19 @@ storage_desc() {
 
 drive_write_mode_desc() {
   case "${1:-$DRIVE_WRITE_MODE}" in
-    auto)       echo "智能双通道 (有 colab auth 优先 Drive API 流式直传 0 本地缓存，否则 FUSE 直写 + 水位背压)" ;;
-    api_stream) echo "强制 Drive REST API v3 流式直传 (0 本地写缓存、HTTP 200 真落盘，需远端 colab auth)" ;;
-    fuse)       echo "纯 FUSE 直落 (/content/drive 顺序直写 + 本地根盘水位背压，无需 colab auth)" ;;
+    auto)       echo "智能双通道 (静默注入/已有 Drive 凭证时优先 API 流式直传 0 本地缓存，否则 FUSE 直写 + 水位背压)" ;;
+    api_stream) echo "强制 Drive REST API v3 流式直传 (0 本地写缓存、HTTP 200 真落盘，优先静默免验证注入凭证)" ;;
+    fuse)       echo "纯 FUSE 直落 (/content/drive 顺序直写 + 本地根盘水位背压)" ;;
     *)          echo "$1" ;;
+  esac
+}
+
+drive_mount_mode_desc() {
+  case "${1:-$DRIVE_MOUNT_MODE}" in
+    auto)   echo "免验证优先 (本地含完整 drive 权限时静默 rclone mount，否则回退 colab drivemount)" ;;
+    rclone) echo "强制静默 rclone mount (零弹窗挂载 /content/drive/MyDrive，需本地账号含 drive 权限)" ;;
+    colab)  echo "官方 colab drivemount (dfs_ephemeral 浏览器授权挂载 DriveFS)" ;;
+    *)      echo "$1" ;;
   esac
 }
 

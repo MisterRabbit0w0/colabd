@@ -108,9 +108,17 @@ Configure both the runtime layout (`STORAGE_MODE`) and download/Drive write tran
 
 | Drive write mode (`DRIVE_WRITE_MODE`) | Direct-to-Drive transport behavior (used only during Drive expansion) |
 | :--- | :--- |
-| `auto` | Uses **Google Drive REST API v3 Resumable Streaming** (0 local cache, HTTP 200 verified) whenever remote `colab auth` credentials are present; automatically falls back to FUSE direct-write with local disk watermark backpressure |
-| `api_stream` | Enforces Google Drive REST API v3 streaming upload (automatically triggers `colab auth` on expansion start) |
-| `fuse` | Uses sequential `/content/drive` FUSE direct-write with local root disk watermark backpressure and pre-exit flush protection (no `colab auth` needed) |
+| `auto` | Silently provisions full-Drive credentials from your single local CLI login and uses **Google Drive REST API v3 Resumable Streaming** (0 local cache, HTTP 200 verified); automatically falls back to FUSE direct-write with local disk watermark backpressure |
+| `api_stream` | Enforces Google Drive REST API v3 streaming upload (silently provisions credentials first, falling back to interactive auth only if local credentials lack full `drive` scope) |
+| `fuse` | Uses sequential `/content/drive` FUSE direct-write with local root disk watermark backpressure and pre-exit flush protection |
+
+| Drive mount mode (`DRIVE_MOUNT_MODE`) | Remote `/content/drive/MyDrive` mount backend (used only during Drive expansion) |
+| :--- | :--- |
+| `auto` | Zero-prompt first: mounts Google Drive via `rclone mount` using silently provisioned OAuth credentials from your single CLI login; falls back to `colab drivemount` if full `drive` scope or Drive API quota project is unavailable |
+| `rclone` | Enforces silent `rclone mount` (zero per-VM prompts; requires full `drive` scope from `colabd auth login` / `refresh`) |
+| `colab` | Uses official `colab drivemount` (`dfs_ephemeral` browser authorization) |
+
+> **Zero-prompt Google Drive note:** Google's `drive.googleapis.com` API requires an `X-Goog-User-Project` header when using `google-colab-cli`'s default Cloud SDK OAuth client (`764086051850-...`). For zero-prompt Drive API streaming and `rclone mount`, either set `DRIVE_QUOTA_PROJECT` in Settings `[12] -> [6]` (any free GCP project with Google Drive API enabled) or place your own Desktop OAuth client JSON at `~/.colab-cli-oauth-config.json`. Pure local NVMe mode (`STORAGE_MODE=local_nvme`) needs neither.
 
 ## CLI subcommands
 

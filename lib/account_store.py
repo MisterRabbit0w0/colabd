@@ -10,6 +10,7 @@ OAuth2 token revocation, scope validation, and optional orphan unassignment.
 """
 
 import argparse
+import contextlib
 import datetime
 import json
 import os
@@ -20,9 +21,11 @@ import subprocess
 import sys
 import tempfile
 import threading
+import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, List, Optional, Tuple
+import webbrowser
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 COLAB_KEYRING_SERVICE = "google-colab-cli"
 COLAB_KEYRING_USER = "oauth_token"
@@ -31,19 +34,44 @@ PROFILE_KEYRING_USER_PREFIX = "oauth_token:"
 KEYRING_TIMEOUT_SECONDS = 15.0
 
 REVOKE_URL = "https://oauth2.googleapis.com/revoke"
+DEFAULT_TOKEN_URI = "https://oauth2.googleapis.com/token"
+DEFAULT_TOKENINFO_URL = "https://oauth2.googleapis.com/tokeninfo"
+DEFAULT_DRIVE_API_BASE = "https://www.googleapis.com/drive/v3"
+REMOTE_REDIRECT_URI = "https://sdk.cloud.google.com/applicationdefaultauthcode.html"
+DEFAULT_CLOUD_SDK_ADC_CLIENT_ID = (
+    "764086051850-6qr4p6gpi6hn506pt8ejuq83di341hur.apps.googleusercontent.com"
+)
 
-SCOPE_COLAB = "https://www.googleapis.com/auth/colaboratory"
+SCOPE_OPENID = "openid"
+SCOPE_PROFILE = "https://www.googleapis.com/auth/userinfo.profile"
 SCOPE_EMAIL = "https://www.googleapis.com/auth/userinfo.email"
 SCOPE_CLOUD = "https://www.googleapis.com/auth/cloud-platform"
-SCOPE_DRIVE = "https://www.googleapis.com/auth/drive.file"
+SCOPE_COLAB = "https://www.googleapis.com/auth/colaboratory"
+SCOPE_DRIVE_FILE = "https://www.googleapis.com/auth/drive.file"
+SCOPE_DRIVE_FULL = "https://www.googleapis.com/auth/drive"
+SCOPE_DRIVE = SCOPE_DRIVE_FILE  # backward-compatible alias
+
+# Exact 6 scopes that google-colab-cli v0.8.0 refreshes unconditionally on every
+# token refresh and `colab whoami`. Missing ANY of them causes HTTP 400 invalid_scope.
+OAUTH2_PUBLIC_SCOPES = [
+    SCOPE_OPENID,
+    SCOPE_PROFILE,
+    SCOPE_EMAIL,
+    SCOPE_CLOUD,
+    SCOPE_COLAB,
+    SCOPE_DRIVE_FILE,
+]
+# Single-login full scope set: all 6 colab-cli scopes + full Drive scope for
+# verification-free remote VM Drive API streaming & rclone mounting.
+OAUTH2_FULL_SCOPES = OAUTH2_PUBLIC_SCOPES + [SCOPE_DRIVE_FULL]
 
 REQUIRED_SCOPES = {
-    "oauth2": [SCOPE_COLAB, SCOPE_EMAIL],
+    "oauth2": list(OAUTH2_PUBLIC_SCOPES),
     "adc": [SCOPE_COLAB, SCOPE_CLOUD],
 }
 OPTIONAL_SCOPES = {
-    "oauth2": [SCOPE_DRIVE],
-    "adc": [SCOPE_EMAIL],
+    "oauth2": [SCOPE_DRIVE_FULL],
+    "adc": [SCOPE_EMAIL, SCOPE_DRIVE_FULL],
 }
 
 
@@ -381,7 +409,34 @@ def _extract_adc_email(adc_path: Optional[str]) -> str:
     return ""
 
 
-def _parse_whoami_output(text: str, auth_mode: str, adc_file: str = "") -> Dict[str, Any]:
+def _evaluate_scopes(scopes: List[str], auth_mode: str, email: str = "") -> Tuple[List[str], List[str]]:
+    scope_set = set(scopes)
+    # Google tokeninfo may emit OIDC short scopes 'email' / 'profile' instead of full URIs.
+    if "email" in scope_set:
+        scope_set.add(SCOPE_EMAIL)
+    if "profile" in scope_set:
+        scope_set.add(SCOPE_PROFILE)
+
+    missing_req: List[str] = []
+    missing_opt: List[str] = []
+    for req in REQUIRED_SCOPES.get(auth_mode, []):
+        if req not in scope_set:
+            missing_req.append(req)
+    for opt in OPTIONAL_SCOPES.get(auth_mode, []):
+        if opt not in scope_set:
+            missing_opt.append(opt)
+    if auth_mode == "adc" and not email and SCOPE_EMAIL not in scope_set:
+        if SCOPE_EMAIL not in missing_req:
+            missing_req.append(SCOPE_EMAIL)
+    return missing_req, missing_opt
+
+
+def _parse_whoami_output(
+    text: str,
+    auth_mode: str,
+    adc_file: str = "",
+    extra_scopes: Optional[List[str]] = None,
+) -> Dict[str, Any]:
     email = ""
     scopes: List[str] = []
     saw_scopes_header = False
@@ -399,25 +454,19 @@ def _parse_whoami_output(text: str, auth_mode: str, adc_file: str = "") -> Dict[
             if m_sc:
                 scopes.append(m_sc.group(1).strip())
 
+    if extra_scopes:
+        for sc in extra_scopes:
+            s = sc.strip()
+            if s:
+                scopes.append(s)
+
     if not email and auth_mode == "adc" and adc_file:
         email = _extract_adc_email(adc_file)
 
     missing_req: List[str] = []
     missing_opt: List[str] = []
     if saw_scopes_header:
-        scope_set = set(scopes)
-        # Google tokeninfo may emit OIDC short scope 'email' instead of full userinfo.email URI.
-        if "email" in scope_set:
-            scope_set.add(SCOPE_EMAIL)
-        for req in REQUIRED_SCOPES.get(auth_mode, []):
-            if req not in scope_set:
-                missing_req.append(req)
-        for opt in OPTIONAL_SCOPES.get(auth_mode, []):
-            if opt not in scope_set:
-                missing_opt.append(opt)
-        if auth_mode == "adc" and not email and SCOPE_EMAIL not in scope_set:
-            if SCOPE_EMAIL not in missing_req:
-                missing_req.append(SCOPE_EMAIL)
+        missing_req, missing_opt = _evaluate_scopes(scopes, auth_mode, email=email)
 
     return {
         "email": email,
@@ -426,6 +475,505 @@ def _parse_whoami_output(text: str, auth_mode: str, adc_file: str = "") -> Dict[
         "missing_req": missing_req,
         "missing_opt": missing_opt,
     }
+
+
+def load_colab_oauth_client_config(config_path: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Resolve OAuth2 installed-app client config using google-colab-cli's exact lookup order."""
+    candidates: List[pathlib.Path] = []
+    if config_path:
+        candidates.append(pathlib.Path(os.path.expanduser(config_path)))
+    env_cfg = os.environ.get("COLABD_OAUTH_CLIENT_CONFIG", "").strip()
+    if env_cfg:
+        candidates.append(pathlib.Path(os.path.expanduser(env_cfg)))
+    candidates.append(pathlib.Path(os.path.expanduser("~/.colab-cli-oauth-config.json")))
+
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                data = json.loads(cand.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+
+    try:
+        from importlib import resources
+
+        ref = resources.files("colab_cli").joinpath("oauth_config.json")
+        if ref.is_file():
+            data = json.loads(ref.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return None
+
+
+def build_minimal_authorized_user_dict(
+    raw_info: Dict[str, Any],
+    fallback_client_config: Optional[Dict[str, Any]] = None,
+    quota_project_id: Optional[str] = None,
+) -> Optional[Dict[str, str]]:
+    """Build a clean minimal `authorized_user` ADC dict.
+
+    Intentionally strips `token`, `access_token`, `expiry`, `scopes`, `id_token`,
+    `account`, and `universe_domain` so a downgraded 6-scope `colab_cli` keyring
+    token never hides full scopes (like `drive`) granted to the underlying
+    `refresh_token`.
+
+    Preserves `quota_project_id` (from explicit arg, `COLABD_DRIVE_QUOTA_PROJECT`,
+    `GOOGLE_CLOUD_QUOTA_PROJECT`, or `raw_info["quota_project_id"]`) because
+    Google's `drive.googleapis.com` API rejects default ADC client
+    `764086051850-...` requests with HTTP 403 unless `X-Goog-User-Project` is set.
+    """
+    if not isinstance(raw_info, dict):
+        return None
+    cred_type = str(raw_info.get("type") or "").strip()
+    if cred_type and cred_type != "authorized_user":
+        return None
+
+    fallback_installed: Dict[str, Any] = {}
+    if isinstance(fallback_client_config, dict):
+        inner = fallback_client_config.get("installed") or fallback_client_config.get("web") or {}
+        if isinstance(inner, dict):
+            fallback_installed = inner
+
+    client_id = str(raw_info.get("client_id") or fallback_installed.get("client_id") or "").strip()
+    client_secret = str(raw_info.get("client_secret") or fallback_installed.get("client_secret") or "").strip()
+    refresh_token = str(raw_info.get("refresh_token") or "").strip()
+    token_uri = str(
+        os.environ.get("COLABD_TOKEN_URI", "").strip()
+        or raw_info.get("token_uri")
+        or fallback_installed.get("token_uri")
+        or DEFAULT_TOKEN_URI
+    ).strip()
+
+    if not (client_id and client_secret and refresh_token):
+        return None
+
+    out: Dict[str, str] = {
+        "type": "authorized_user",
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "refresh_token": refresh_token,
+        "token_uri": token_uri,
+    }
+    resolved_qp = str(
+        (quota_project_id if quota_project_id is not None else "")
+        or os.environ.get("COLABD_DRIVE_QUOTA_PROJECT", "").strip()
+        or os.environ.get("GOOGLE_CLOUD_QUOTA_PROJECT", "").strip()
+        or raw_info.get("quota_project_id")
+        or ""
+    ).strip()
+    if resolved_qp:
+        out["quota_project_id"] = resolved_qp
+    return out
+
+
+def refresh_access_token_from_minimal_adc(
+    minimal_adc: Dict[str, str],
+    scopes: Optional[List[str]] = None,
+    timeout: float = 15.0,
+) -> Tuple[str, List[str], Optional[int]]:
+    """Exchange a refresh_token directly against the OAuth2 token endpoint.
+
+    When `scopes` is None, omits the `scope` parameter so Google returns an access
+    token carrying ALL scopes granted to the refresh_token (even if one of colab-cli's
+    6 PUBLIC_SCOPES was unchecked, or if full `drive` scope was granted).
+    """
+    form: Dict[str, str] = {
+        "grant_type": "refresh_token",
+        "client_id": minimal_adc["client_id"],
+        "client_secret": minimal_adc["client_secret"],
+        "refresh_token": minimal_adc["refresh_token"],
+    }
+    if scopes:
+        form["scope"] = " ".join(scopes)
+
+    token_uri = os.environ.get("COLABD_TOKEN_URI", "").strip() or minimal_adc.get("token_uri") or DEFAULT_TOKEN_URI
+    body = urllib.parse.urlencode(form).encode("utf-8")
+    req = urllib.request.Request(
+        token_uri,
+        data=body,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    if not isinstance(data, dict) or not data.get("access_token"):
+        raise RuntimeError("OAuth2 token endpoint did not return an access_token")
+    access_token = str(data["access_token"])
+    granted = [s for s in str(data.get("scope") or "").split() if s]
+    expires_in: Optional[int] = None
+    try:
+        if data.get("expires_in") is not None:
+            expires_in = int(data["expires_in"])
+    except (TypeError, ValueError):
+        expires_in = None
+    return access_token, granted, expires_in
+
+
+def fetch_tokeninfo(
+    access_token: str,
+    tokeninfo_url: Optional[str] = None,
+    timeout: float = 10.0,
+) -> Dict[str, Any]:
+    """Query Google's OAuth2 tokeninfo endpoint for the exact email & granted scopes."""
+    base = (tokeninfo_url or os.environ.get("COLABD_TOKENINFO_URL") or DEFAULT_TOKENINFO_URL).rstrip("?")
+    qs = urllib.parse.urlencode({"access_token": access_token})
+    req = urllib.request.Request(f"{base}?{qs}", method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    return data if isinstance(data, dict) else {}
+
+
+def inspect_minimal_adc_identity_and_scopes(
+    minimal_adc: Dict[str, str],
+    auth_mode: str = "oauth2",
+    timeout: float = 15.0,
+) -> Dict[str, Any]:
+    """Refresh without restricting scopes and inspect exact email + full granted scopes via tokeninfo."""
+    access_token, refresh_scopes, _ = refresh_access_token_from_minimal_adc(
+        minimal_adc, scopes=None, timeout=timeout
+    )
+    info = fetch_tokeninfo(access_token, timeout=timeout)
+    email = str(info.get("email") or "").strip().lower()
+    ti_scopes = [s for s in str(info.get("scope") or "").split() if s]
+    scopes = sorted(set(ti_scopes or refresh_scopes))
+    missing_req, missing_opt = _evaluate_scopes(scopes, auth_mode, email=email)
+    return {
+        "email": email,
+        "scope_checked": True,
+        "scopes": scopes,
+        "missing_req": missing_req,
+        "missing_opt": missing_opt,
+    }
+
+
+def check_minimal_adc_has_drive_scope(
+    minimal_adc: Dict[str, str],
+    timeout: float = 15.0,
+) -> Tuple[bool, Optional[str], Optional[int]]:
+    """Verify whether `minimal_adc`'s refresh_token can mint a full `drive` access token.
+
+    Returns `(has_drive_scope, access_token_or_None, expires_in_or_None)`.
+    """
+    try:
+        access_token, granted, expires_in = refresh_access_token_from_minimal_adc(
+            minimal_adc, scopes=[SCOPE_DRIVE_FULL], timeout=timeout
+        )
+    except urllib.error.HTTPError:
+        return False, None, None
+    except Exception:
+        return False, None, None
+
+    if SCOPE_DRIVE_FULL in set(granted):
+        return True, access_token, expires_in
+
+    try:
+        info = fetch_tokeninfo(access_token, timeout=timeout)
+        ti_scopes = set(str(info.get("scope") or "").split())
+        if SCOPE_DRIVE_FULL in ti_scopes:
+            return True, access_token, expires_in
+    except Exception:
+        pass
+    return False, None, None
+
+
+def probe_drive_api_access(
+    access_token: str,
+    quota_project_id: str = "",
+    drive_api_base: Optional[str] = None,
+    timeout: float = 10.0,
+) -> Tuple[bool, str]:
+    """Verify that `access_token` can actually call Google Drive API v3 (not blocked by HTTP 403 quota project)."""
+    if not access_token:
+        return False, "empty_token"
+    base = (drive_api_base or os.environ.get("COLABD_DRIVE_API_BASE") or DEFAULT_DRIVE_API_BASE).rstrip("/")
+    headers = {"Authorization": f"Bearer {access_token}", "User-Agent": "colabd/0.2"}
+    qp = quota_project_id.strip()
+    if qp:
+        headers["X-Goog-User-Project"] = qp
+    req = urllib.request.Request(f"{base}/about?fields=user", headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if 200 <= getattr(resp, "status", 200) < 300:
+                return True, "ok"
+            return False, f"http_{getattr(resp, 'status', 0)}"
+    except urllib.error.HTTPError as exc:
+        try:
+            body = exc.read().decode("utf-8", errors="replace")
+        except Exception:
+            body = ""
+        low = body.lower()
+        if exc.code == 403 and any(
+            marker in low
+            for marker in (
+                "quota project",
+                "has not been used in project",
+                "accessnotconfigured",
+                "service_disabled",
+                "x-goog-user-project",
+            )
+        ):
+            return False, "quota_project_required"
+        if exc.code in (401, 403) and ("insufficient" in low or "invalid_scope" in low):
+            return False, "missing_scope"
+        return False, f"http_{exc.code}"
+    except Exception as exc:
+        return False, f"error:{exc}"
+
+
+def verify_minimal_adc_drive_ready(
+    minimal_adc: Dict[str, str],
+    timeout: float = 15.0,
+) -> Tuple[str, Optional[str], Optional[int], str]:
+    """Verify BOTH full `drive` OAuth2 scope AND real Drive API v3 access (quota project check).
+
+    Returns `(status, access_token_or_None, expires_in_or_None, detail)` where status is one of:
+      - `"ok"`
+      - `"missing_scope"`
+      - `"quota_project_required"`
+      - `"error"`
+    """
+    has_drive, tok, exp = check_minimal_adc_has_drive_scope(minimal_adc, timeout=timeout)
+    if not has_drive or not tok:
+        return (
+            "missing_scope",
+            None,
+            None,
+            "本地账号凭证尚未授予完整 Google Drive 权限域 (https://www.googleapis.com/auth/drive)",
+        )
+    if os.environ.get("COLABD_SKIP_DRIVE_API_PROBE") == "1":
+        return "ok", tok, exp, "ok"
+
+    qp = str(minimal_adc.get("quota_project_id") or "").strip()
+    api_ok, reason = probe_drive_api_access(tok, quota_project_id=qp, timeout=timeout)
+    if api_ok:
+        return "ok", tok, exp, "ok"
+    if reason == "quota_project_required":
+        return (
+            "quota_project_required",
+            None,
+            None,
+            "当前默认 Cloud SDK 客户端 (764086051850) 调用 drive.googleapis.com 需要设置已启用 Drive API 的 GCP Quota Project "
+            "(请在设置 [12]->[6] 配置 DRIVE_QUOTA_PROJECT，或将自建 Desktop OAuth 客户端 JSON 放至 ~/.colab-cli-oauth-config.json)",
+        )
+    if reason == "missing_scope":
+        return (
+            "missing_scope",
+            None,
+            None,
+            "本地账号凭证缺少完整 Google Drive 权限域 (https://www.googleapis.com/auth/drive)",
+        )
+    return "error", None, None, f"Drive API 连通性预检未通过 ({reason})"
+
+
+def _read_auth_code_from_user(prompt: str = "Enter the authorization code: ") -> str:
+    # Always write the interactive prompt to stderr (matching URL/instructions) so callers that
+    # capture/silence stdout (`oauth-login >/dev/null`) never swallow the input prompt!
+    sys.stderr.write(prompt)
+    sys.stderr.flush()
+    if os.environ.get("COLABD_OAUTH_USE_STDIN") != "1":
+        try:
+            with open("/dev/tty", "r", encoding="utf-8", errors="replace") as tty:
+                line = tty.readline()
+                if line == "":
+                    raise EOFError("EOF on /dev/tty")
+                return line.strip()
+        except (FileNotFoundError, OSError):
+            pass
+    line = sys.stdin.readline()
+    if line == "":
+        raise EOFError("EOF on stdin")
+    return line.strip()
+
+
+class _AutoFlushStream:
+    """Thin stream proxy that flushes after every write (e.g. unbuffered auth URL prompts)."""
+
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+
+    def write(self, data: str) -> int:
+        n = self._stream.write(data)
+        self._stream.flush()
+        return n
+
+    def flush(self) -> None:
+        self._stream.flush()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+
+def _can_auto_open_browser(open_browser: bool = True) -> bool:
+    if not open_browser:
+        return False
+    if os.environ.get("COLABD_NO_OPEN_BROWSER") == "1":
+        return False
+    browser_env = os.environ.get("BROWSER", "").strip()
+    if browser_env in ("/usr/bin/false", "/bin/false", "false"):
+        return False
+    # Headless Linux without DISPLAY/WAYLAND_DISPLAY (and no explicit BROWSER) either raises
+    # webbrowser.Error or launches a blocking text browser (lynx/w3m) in the SSH TTY.
+    if (
+        sys.platform.startswith("linux")
+        and not os.environ.get("DISPLAY")
+        and not os.environ.get("WAYLAND_DISPLAY")
+        and not browser_env
+    ):
+        return False
+    return True
+
+
+def _try_open_oauth_browser(url: str) -> bool:
+    if not _can_auto_open_browser(True):
+        return False
+    try:
+        from colab_cli.utils import open_url_in_browser  # type: ignore
+
+        return bool(open_url_in_browser(url))
+    except Exception:
+        return False
+
+
+def _client_supports_remote_redirect(cfg: Dict[str, Any]) -> bool:
+    """Return True if client config supports Google's Cloud SDK remote copy-paste redirect URI."""
+    if os.environ.get("COLABD_OAUTH_FORCE_REMOTE") == "1":
+        return True
+    inner = cfg.get("installed") or cfg.get("web") or {}
+    if not isinstance(inner, dict):
+        return True
+    client_id = str(inner.get("client_id") or "").strip()
+    if client_id == DEFAULT_CLOUD_SDK_ADC_CLIENT_ID:
+        return True
+    redirects = inner.get("redirect_uris")
+    if not isinstance(redirects, list) or not redirects:
+        return True
+    if REMOTE_REDIRECT_URI in redirects:
+        return True
+    # Custom Google Cloud Console Desktop OAuth clients only register http://localhost
+    # (reusing REMOTE_REDIRECT_URI on them causes Google 400 redirect_uri_mismatch).
+    has_localhost = any(
+        isinstance(u, str) and (u.startswith("http://localhost") or u.startswith("http://127.0.0.1"))
+        for u in redirects
+    )
+    return not has_localhost
+
+
+def run_oauth2_remote_login(
+    colab_config_dir: str,
+    scopes: Optional[List[str]] = None,
+    client_config: Optional[Dict[str, Any]] = None,
+    flow_factory: Optional[Callable[[Dict[str, Any], List[str]], Any]] = None,
+    input_reader: Optional[Callable[[str], str]] = None,
+    browser_opener: Optional[Callable[[str], bool]] = None,
+    open_browser: bool = True,
+) -> Tuple[bool, str]:
+    """Run OAuth2 login requesting full scopes (6 PUBLIC_SCOPES + full drive)
+    and store the resulting token JSON in google-colab-cli's active keyring slot.
+
+    Uses Google's remote copy-paste landing page for the bundled Cloud SDK OAuth
+    client (`764086051850-...`), and automatically switches to `run_local_server`
+    for custom Desktop OAuth clients (`~/.colab-cli-oauth-config.json`) whose
+    `redirect_uris` only register localhost (preventing `redirect_uri_mismatch`).
+    """
+    cfg = client_config if client_config is not None else load_colab_oauth_client_config()
+    if not cfg:
+        return False, "未找到 google-colab-cli OAuth2 客户端配置 (oauth_config.json)"
+
+    req_scopes = list(scopes) if scopes is not None else list(OAUTH2_FULL_SCOPES)
+    if flow_factory is None:
+        try:
+            from google_auth_oauthlib.flow import InstalledAppFlow  # type: ignore
+        except Exception as exc:
+            return False, f"缺少 google_auth_oauthlib 依赖: {exc}"
+        flow = InstalledAppFlow.from_client_config(cfg, req_scopes)
+    else:
+        flow = flow_factory(cfg, req_scopes)
+
+    use_remote = _client_supports_remote_redirect(cfg)
+    prev_relax = os.environ.get("OAUTHLIB_RELAX_TOKEN_SCOPE")
+    os.environ["OAUTHLIB_RELAX_TOKEN_SCOPE"] = "1"
+    try:
+        if not use_remote and hasattr(flow, "run_local_server"):
+            sys.stderr.write(
+                "\n[自定义 OAuth 客户端] 检测到自定义 Desktop OAuth 客户端，将启动本地回调服务完成全部权限授权...\n"
+            )
+            sys.stderr.flush()
+            effective_open_browser = _can_auto_open_browser(open_browser)
+            flushing_err = _AutoFlushStream(sys.stderr)
+            try:
+                # InstalledAppFlow.run_local_server() prints authorization_prompt_message to sys.stdout
+                # without flush=True, and calls webbrowser.get().open() BEFORE printing the URL;
+                # redirect stdout to auto-flushing sys.stderr and fall back to open_browser=False if
+                # launching a browser fails (e.g. headless/SSH hosts raising webbrowser.Error).
+                with contextlib.redirect_stdout(flushing_err):
+                    try:
+                        creds = flow.run_local_server(
+                            port=0,
+                            prompt="consent",
+                            open_browser=effective_open_browser,
+                        )
+                    except webbrowser.Error:
+                        if not effective_open_browser:
+                            raise
+                        sys.stderr.write(
+                            "(无法自动打开默认浏览器，请手动复制下方链接到浏览器完成授权)\n"
+                        )
+                        sys.stderr.flush()
+                        creds = flow.run_local_server(
+                            port=0,
+                            prompt="consent",
+                            open_browser=False,
+                        )
+            except KeyboardInterrupt:
+                return False, "用户取消了 OAuth2 授权"
+            except Exception as exc:
+                return False, f"自定义 OAuth2 本地回调授权失败: {exc}"
+        else:
+            flow.redirect_uri = REMOTE_REDIRECT_URI
+            auth_url, _ = flow.authorization_url(prompt="consent", token_usage="remote")
+
+            sys.stderr.write("\nTo authorize colabd / colab-cli, visit this URL in any browser:\n\n")
+            sys.stderr.write(f"  {auth_url}\n\n")
+            if open_browser:
+                opener = browser_opener or _try_open_oauth_browser
+                if opener(auth_url):
+                    sys.stderr.write("(已尝试在默认浏览器打开授权页；若未弹出请手动复制上方链接)\n")
+            sys.stderr.write("After approving ALL checkboxes, Google will display an authorization code.\n")
+            sys.stderr.flush()
+
+            reader = input_reader or _read_auth_code_from_user
+            try:
+                code = reader("Enter the authorization code: ").strip()
+            except (KeyboardInterrupt, EOFError):
+                return False, "用户取消了 OAuth2 授权输入"
+
+            if not code:
+                return False, "未输入授权码"
+
+            try:
+                flow.fetch_token(code=code)
+            except Exception as exc:
+                return False, f"交换 OAuth2 授权码失败: {exc}"
+            creds = flow.credentials
+    finally:
+        if prev_relax is None:
+            os.environ.pop("OAUTHLIB_RELAX_TOKEN_SCOPE", None)
+        else:
+            os.environ["OAUTHLIB_RELAX_TOKEN_SCOPE"] = prev_relax
+
+    token_json = creds.to_json()
+
+    kr = _KeyringAdapter()
+    legacy = _legacy_token_path(colab_config_dir)
+    if kr.set(COLAB_KEYRING_SERVICE, COLAB_KEYRING_USER, token_json):
+        _remove_file_quiet(legacy)
+        return True, "keyring"
+    _atomic_write_private(legacy, token_json)
+    return True, "legacy"
 
 
 def _scope_status_label(meta: Dict[str, Any]) -> str:
@@ -567,7 +1115,7 @@ def cmd_meta_set(args: argparse.Namespace) -> int:
 
 def cmd_parse_whoami(args: argparse.Namespace) -> int:
     text = sys.stdin.read() if args.text == "-" else args.text
-    info = _parse_whoami_output(text, args.auth_mode, args.adc_file)
+    info = _parse_whoami_output(text, args.auth_mode, args.adc_file, extra_scopes=args.extra_scope)
     fields = [
         _sanitize_tsv(info["email"]),
         "1" if info["scope_checked"] else "0",
@@ -823,6 +1371,89 @@ def cmd_oauth_peek_active_email(args: argparse.Namespace) -> int:
     return 1
 
 
+def load_active_minimal_adc(
+    auth_mode: str,
+    colab_config_dir: str,
+    adc_file: str = "",
+) -> Optional[Dict[str, str]]:
+    """Load local active OAuth2 or ADC credentials as a stripped minimal authorized_user dict."""
+    if auth_mode == "adc":
+        src = adc_file or os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+        if not src:
+            src = str(
+                pathlib.Path(os.environ.get("CLOUDSDK_CONFIG", "~/.config/gcloud")).expanduser()
+                / "application_default_credentials.json"
+            )
+        p = pathlib.Path(os.path.expanduser(src))
+        if not p.is_file():
+            return None
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        return build_minimal_authorized_user_dict(raw)
+
+    kr = _KeyringAdapter()
+    tok, _ = _read_active_oauth_token(kr, colab_config_dir)
+    if not tok:
+        return None
+    try:
+        raw = json.loads(tok)
+    except Exception:
+        return None
+    fallback_cfg = load_colab_oauth_client_config()
+    return build_minimal_authorized_user_dict(raw, fallback_client_config=fallback_cfg)
+
+
+def cmd_oauth_login(args: argparse.Namespace) -> int:
+    ok, detail = run_oauth2_remote_login(
+        colab_config_dir=args.colab_config_dir,
+        open_browser=not args.no_open_browser,
+    )
+    if not ok:
+        print(detail, file=sys.stderr)
+        return 1
+    if not getattr(args, "quiet", False):
+        print(detail)
+    return 0
+
+
+def cmd_oauth_inspect_active(args: argparse.Namespace) -> int:
+    minimal = load_active_minimal_adc("oauth2", args.colab_config_dir)
+    if not minimal:
+        return 1
+    try:
+        info = inspect_minimal_adc_identity_and_scopes(minimal, auth_mode="oauth2", timeout=args.timeout)
+    except Exception as exc:
+        print(f"Failed to inspect active OAuth2 token: {exc}", file=sys.stderr)
+        return 1
+    fields = [
+        _sanitize_tsv(info["email"]),
+        "1" if info["scope_checked"] else "0",
+        _sanitize_tsv(",".join(info["missing_req"])),
+        _sanitize_tsv(",".join(info["missing_opt"])),
+        _sanitize_tsv(",".join(info["scopes"])),
+    ]
+    print(FIELD_SEP.join(fields))
+    return 0
+
+
+def cmd_oauth_check_drive_scope(args: argparse.Namespace) -> int:
+    minimal = load_active_minimal_adc("oauth2", args.colab_config_dir)
+    if not minimal:
+        return 1
+    has_drive, _tok, _exp = check_minimal_adc_has_drive_scope(minimal, timeout=args.timeout)
+    return 0 if has_drive else 1
+
+
+def cmd_adc_check_drive_scope(args: argparse.Namespace) -> int:
+    minimal = load_active_minimal_adc("adc", args.colab_config_dir, adc_file=args.adc_file)
+    if not minimal:
+        return 1
+    has_drive, _tok, _exp = check_minimal_adc_has_drive_scope(minimal, timeout=args.timeout)
+    return 0 if has_drive else 1
+
+
 def cmd_sessions_list(args: argparse.Namespace) -> int:
     path = pathlib.Path(os.path.expanduser(args.sessions_file))
     for name, accel, shape, endpoint in _parse_sessions_file(path):
@@ -941,6 +1572,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("auth_mode", choices=["oauth2", "adc"])
     p.add_argument("text")
     p.add_argument("--adc-file", default="")
+    p.add_argument("--extra-scope", action="append", default=[])
     p.set_defaults(func=cmd_parse_whoami)
 
     p = sub.add_parser("adc-extract-email")
@@ -1005,6 +1637,28 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("oauth-peek-active-email")
     p.add_argument("--colab-config-dir", default=default_colab_dir)
     p.set_defaults(func=cmd_oauth_peek_active_email)
+
+    p = sub.add_parser("oauth-login")
+    p.add_argument("--colab-config-dir", default=default_colab_dir)
+    p.add_argument("--no-open-browser", action="store_true")
+    p.add_argument("--quiet", action="store_true")
+    p.set_defaults(func=cmd_oauth_login)
+
+    p = sub.add_parser("oauth-inspect-active")
+    p.add_argument("--colab-config-dir", default=default_colab_dir)
+    p.add_argument("--timeout", type=float, default=15.0)
+    p.set_defaults(func=cmd_oauth_inspect_active)
+
+    p = sub.add_parser("oauth-check-drive-scope")
+    p.add_argument("--colab-config-dir", default=default_colab_dir)
+    p.add_argument("--timeout", type=float, default=15.0)
+    p.set_defaults(func=cmd_oauth_check_drive_scope)
+
+    p = sub.add_parser("adc-check-drive-scope")
+    p.add_argument("adc_file")
+    p.add_argument("--colab-config-dir", default=default_colab_dir)
+    p.add_argument("--timeout", type=float, default=15.0)
+    p.set_defaults(func=cmd_adc_check_drive_scope)
 
     p = sub.add_parser("sessions-list")
     p.add_argument("sessions_file")

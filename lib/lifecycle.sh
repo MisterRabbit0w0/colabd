@@ -845,13 +845,14 @@ build_remote_runner() {
   eff_engine="$(resolve_effective_engine "$MODEL_PRESET")"
   local spec_json=""
   spec_json="$(model_registry resolve "$MODEL_PRESET" 2>/dev/null || echo "{}")"
+  local effective_quota_project="${DRIVE_QUOTA_PROJECT:-${COLABD_DRIVE_QUOTA_PROJECT:-${GOOGLE_CLOUD_QUOTA_PROJECT:-}}}"
 
   "$host_py" - \
     "$eff_engine" "$MODEL_PRESET" "$spec_json" \
     "$MAYA_CONTEXT" "$MAYA_DRAFTING" "$MAYA_PORT" "$remote_port" \
     "$STRATA_KV_FORMAT" "$STRATA_PARALLEL" "$STRATA_BUILD_FALLBACK" \
     "$MAYA_ABLATION" "$MAYA_ABLATE_DEFAULT" \
-    "$effective_storage" "$HF_DOWNLOAD_CONCURRENCY" "$effective_drive_write" "$EXPERT_RAM_POLICY" \
+    "$effective_storage" "$HF_DOWNLOAD_CONCURRENCY" "$effective_drive_write" "$effective_quota_project" "$EXPERT_RAM_POLICY" \
     "$CUSTOM_MODELS_DIR" "$DRIVE_CACHE_DIR" \
     "$TUNNEL_MODE" "$CF_TUNNEL_TOKEN" "$CF_PUBLIC_HOSTNAME" \
     "$HF_TOKEN" "$MAYA_API_KEY" "$NO_VISION" "$WEB_UI" "$LOCAL_BIND" \
@@ -864,7 +865,7 @@ keys = [
     "maya_context", "maya_drafting", "maya_port", "remote_port",
     "strata_kv_format", "strata_parallel", "strata_build_fallback",
     "maya_ablation", "maya_ablate_default",
-    "storage_mode", "hf_download_concurrency", "drive_write_mode", "expert_ram_policy",
+    "storage_mode", "hf_download_concurrency", "drive_write_mode", "drive_quota_project", "expert_ram_policy",
     "custom_models_dir", "drive_cache_dir",
     "tunnel_mode", "cf_tunnel_token", "cf_public_hostname",
     "hf_token", "maya_api_key", "no_vision", "web_ui", "local_bind",
@@ -936,8 +937,16 @@ verify_remote_drive_mounted() {
   local sess="$1"
   local probe_py="${STATE_DIR}/probe_drive.$$.py"
   cat > "$probe_py" <<'PYDRV'
-import os, sys
-print("DRIVE_MOUNTED_OK" if os.path.isdir("/content/drive/MyDrive") else "DRIVE_NOT_MOUNTED")
+import os
+mp = "/content/drive/MyDrive"
+ok = False
+if os.path.isdir(mp) and (os.path.ismount(mp) or os.path.ismount("/content/drive")):
+    try:
+        os.listdir(mp)
+        ok = True
+    except OSError:
+        ok = False
+print("DRIVE_MOUNTED_OK" if ok else "DRIVE_NOT_MOUNTED")
 PYDRV
   local out=""
   out="$(probe_colab_command "$COLAB_AUTH_MODE" "$ACTIVE_ACCOUNT" 20 exec -s "$sess" -f "$probe_py" 2>/dev/null || true)"
@@ -977,6 +986,17 @@ validate_runtime_settings() {
       return 1
       ;;
   esac
+  case "${DRIVE_MOUNT_MODE:-auto}" in
+    auto|rclone|colab) ;;
+    *)
+      echo "${C_RED}[配置错误] DRIVE_MOUNT_MODE '${DRIVE_MOUNT_MODE}' 无效（仅支持 auto | rclone | colab），请进设置页 [12] 修改。${C_RESET}"
+      return 1
+      ;;
+  esac
+  if [[ -n "${DRIVE_QUOTA_PROJECT:-}" && ! "${DRIVE_QUOTA_PROJECT}" =~ ^[A-Za-z0-9._:-]+$ ]]; then
+    echo "${C_RED}[配置错误] DRIVE_QUOTA_PROJECT '${DRIVE_QUOTA_PROJECT}' 含非法字符（仅允许字母、数字、-、_、.、:），请进设置页 [12] 修改。${C_RESET}"
+    return 1
+  fi
   if [[ "$MODEL_PRESET" == "strata-custom-hf" && -z "$CUSTOM_HF_REPO" && -z "$CUSTOM_HF_FILE" ]]; then
     echo "${C_RED}[配置错误] 当前为 Strata 自定义模型预设，但尚未填写 Hugging Face 仓库或官方目录量化名，请进设置页 [1] 配置。${C_RESET}"
     return 1
@@ -1163,10 +1183,36 @@ action_start_or_restart() {
   fi
 
   local effective_drive_write_mode="$DRIVE_WRITE_MODE"
+  local effective_drive_mount_mode="${DRIVE_MOUNT_MODE:-auto}"
   if [[ "$need_drive" -eq 1 ]]; then
+    local silent_prov_attempted=0
+    local silent_prov_rc=0
+    # 1. Always try silent Drive credential provisioning from local single-login credentials FIRST
+    #    (unless user explicitly chose pure FUSE + official colab drivemount).
+    if [[ "$ran_gcp_auth" -eq 0 && ! ( "$effective_drive_write_mode" == "fuse" && "$effective_drive_mount_mode" == "colab" ) ]]; then
+      silent_prov_attempted=1
+      colab_vm_provision_drive_auth "$SESSION_NAME" --quiet || silent_prov_rc=$?
+      if [[ "$silent_prov_rc" -eq 0 ]]; then
+        ran_gcp_auth=1
+        echo "${C_GREEN}[免验证凭证] 已从本地单次登录凭证静默注入远端 Google Drive 权限 (0 交互、不落 history 日志)。${C_RESET}"
+      elif [[ "$silent_prov_rc" -eq 3 ]]; then
+        echo "${C_YELLOW}[免验证提示] 当前本地账号尚未授予完整 Google Drive 权限域 (drive)，无法静默免验证注入云盘凭证。${C_RESET}"
+        echo "${C_DIM}  一次性升级: 运行 'colabd auth refresh' 勾选全部权限后，以后每次新开实例（含云盘扩容）均将 100% 免验证。${C_RESET}"
+      elif [[ "$silent_prov_rc" -eq 5 ]]; then
+        echo "${C_YELLOW}[免验证提示] 本地账号已含完整 drive 权限，但默认 Cloud SDK 客户端 (764086051850) 调用 drive.googleapis.com 需要 GCP Quota Project (HTTP 403)。${C_RESET}"
+        echo "${C_DIM}  一次性配置: 进设置 [12]->[6] 填写已启用 Google Drive API 的免费 GCP 项目 ID (DRIVE_QUOTA_PROJECT)，或将自建 Desktop OAuth 客户端 JSON 放至 ~/.colab-cli-oauth-config.json。${C_RESET}"
+      fi
+    fi
+
+    # 2. If silent provisioning was unavailable, handle interactive Drive API auth / FUSE fallback
+    local interactive_auth_args=(-s "$SESSION_NAME")
+    if [[ "$silent_prov_attempted" -eq 1 && "$silent_prov_rc" -ne 0 && "$silent_prov_rc" -ne 127 ]]; then
+      interactive_auth_args+=(--interactive)
+    fi
+
     if [[ "$effective_drive_write_mode" == "api_stream" && "$ran_gcp_auth" -eq 0 ]]; then
       echo "${C_CYAN}[Drive API 授权] 当前为强制流式直传模式 (api_stream)，正在校验/完成远端 Drive API 授权回调...${C_RESET}"
-      if colab_cli auth -s "$SESSION_NAME"; then
+      if colab_cli auth "${interactive_auth_args[@]}"; then
         ran_gcp_auth=1
       else
         echo "${C_YELLOW}[警告] 远端 Drive API 授权未完成。${C_RESET}"
@@ -1182,7 +1228,14 @@ action_start_or_restart() {
         effective_drive_write_mode="fuse"
       fi
     elif [[ "$effective_drive_write_mode" == "auto" && "$ran_gcp_auth" -eq 0 ]]; then
-      if colab_vm_drive_auth_ready "$SESSION_NAME"; then
+      local vm_ready=0
+      # Skip redundant remote kernel check when colab_vm_provision_drive_auth just checked the VM!
+      if [[ "$silent_prov_attempted" -eq 0 || "$silent_prov_rc" -eq 127 ]]; then
+        if colab_vm_drive_auth_ready "$SESSION_NAME"; then
+          vm_ready=1
+        fi
+      fi
+      if [[ "$vm_ready" -eq 1 ]]; then
         ran_gcp_auth=1
         echo "${C_GREEN}[Drive API] 远端实例已具备有效 Drive API 凭证，将自动启用 0 本地缓存流式直传。${C_RESET}"
       else
@@ -1190,7 +1243,7 @@ action_start_or_restart() {
         echo "${C_CYAN}[Drive API 授权] 当前为云盘扩容模式 (auto)，远端尚未完成 Google Drive API 授权。${C_RESET}"
         read -r -p "是否立即完成一次性浏览器授权以启用【0 本地缓存流式直传】? [Y/n] (选 n 则改走 FUSE 直写 + 水位背压): " auto_auth_yn
         if [[ ! "${auto_auth_yn:-Y}" =~ ^[Nn]$ ]]; then
-          if colab_cli auth -s "$SESSION_NAME"; then
+          if colab_cli auth "${interactive_auth_args[@]}"; then
             ran_gcp_auth=1
           else
             echo "${C_YELLOW}[回退] 远端 Drive API 授权未完成，本次自动回退至 FUSE 顺序直写 + 本地水位背压。${C_RESET}"
@@ -1202,18 +1255,60 @@ action_start_or_restart() {
         fi
       fi
     fi
-    echo "${C_CYAN}[挂载] 正在挂载 Google Drive 至远端 /content/drive (用于跨盘扩容原地读取与直落写入)...${C_RESET}"
-    colab_cli drivemount -s "$SESSION_NAME" || true
-    # Real `colab drivemount` returns exit code 0 even when drive.mount() raises in the kernel; always verify!
-    if ! verify_remote_drive_mounted "$SESSION_NAME"; then
-      echo "${C_RED}[错误] 当前扩容拓扑 (${effective_storage}) 依赖 Google Drive，但未检测到 /content/drive/MyDrive 挂载。${C_RESET}"
-      echo "${C_YELLOW}  说明: colab drivemount 使用独立的 dfs_ephemeral 浏览器授权流（与本地 drive.file scope 无关）；请确认已完成浏览器授权弹窗，且注意部分 ADC 账号不支持该凭证传播。${C_RESET}"
-      if [[ "$created_fresh_vm" -eq 1 ]]; then
-        echo "${C_YELLOW}[自动回收] 正在立即释放刚分配的空闲 GPU 实例以防扣费...${C_RESET}"
-        stop_colab_instance || true
+
+    # 3. Mount Google Drive: reuse existing mount -> silent rclone mount -> optional fallback to colab drivemount
+    if verify_remote_drive_mounted "$SESSION_NAME"; then
+      echo "${C_GREEN}[挂载] 远端 /content/drive/MyDrive 已处于挂载状态，直接复用。${C_RESET}"
+    else
+      local mounted_via_rclone=0
+      if [[ "$effective_drive_mount_mode" == "auto" || "$effective_drive_mount_mode" == "rclone" ]]; then
+        if [[ "$ran_gcp_auth" -eq 1 ]]; then
+          echo "${C_CYAN}[免验证挂载] 正在通过 rclone mount 静默挂载 Google Drive 至远端 /content/drive/MyDrive (0 弹窗验证)...${C_RESET}"
+          if colab_vm_mount_drive_rclone "$SESSION_NAME"; then
+            mounted_via_rclone=1
+          elif [[ "$effective_drive_mount_mode" == "rclone" ]]; then
+            echo "${C_RED}[错误] 强制静默 rclone mount (DRIVE_MOUNT_MODE=rclone) 挂载失败。${C_RESET}"
+            if [[ "$created_fresh_vm" -eq 1 ]]; then
+              echo "${C_YELLOW}[自动回收] 正在立即释放刚分配的空闲 GPU 实例以防扣费...${C_RESET}"
+              stop_colab_instance || true
+            fi
+            read -r -p "按回车返回主菜单..." _
+            return
+          else
+            echo "${C_YELLOW}[回退] 静默 rclone mount 未成功，自动回退至官方 colab drivemount...${C_RESET}"
+          fi
+        elif [[ "$effective_drive_mount_mode" == "rclone" ]]; then
+          echo "${C_RED}[错误] 当前设为强制静默 rclone 挂载 (DRIVE_MOUNT_MODE=rclone)，但远端缺少可用的 Google Drive API 凭证。${C_RESET}"
+          if [[ "$silent_prov_rc" -eq 5 ]]; then
+            echo "${C_YELLOW}  原因: 默认 Cloud SDK 客户端 (764086051850) 需在设置 [12]->[6] 配置已启用 Drive API 的 GCP 项目 ID (DRIVE_QUOTA_PROJECT)，或使用自建 Desktop OAuth 客户端 (~/.colab-cli-oauth-config.json)。${C_RESET}"
+          else
+            echo "${C_YELLOW}  请先执行一次 'colabd auth refresh' 勾选全部权限（含完整 Google Drive）并确认 Drive API 可用，或在设置 [12] 将挂载方式改为 auto / colab。${C_RESET}"
+          fi
+          if [[ "$created_fresh_vm" -eq 1 ]]; then
+            echo "${C_YELLOW}[自动回收] 正在立即释放刚分配的空闲 GPU 实例以防扣费...${C_RESET}"
+            stop_colab_instance || true
+          fi
+          read -r -p "按回车返回主菜单..." _
+          return
+        fi
       fi
-      read -r -p "按回车返回主菜单..." _
-      return
+
+      if [[ "$mounted_via_rclone" -eq 0 ]]; then
+        echo "${C_CYAN}[挂载] 正在挂载 Google Drive 至远端 /content/drive (用于跨盘扩容原地读取与直落写入)...${C_RESET}"
+        colab_cli drivemount -s "$SESSION_NAME" || true
+      fi
+
+      # Real `colab drivemount` returns exit code 0 even when drive.mount() raises in the kernel; always verify!
+      if ! verify_remote_drive_mounted "$SESSION_NAME"; then
+        echo "${C_RED}[错误] 当前扩容拓扑 (${effective_storage}) 依赖 Google Drive，但未检测到有效的 /content/drive/MyDrive 挂载。${C_RESET}"
+        echo "${C_YELLOW}  说明: 建议配置 DRIVE_QUOTA_PROJECT（或自建 OAuth 客户端）并执行一次 'colabd auth refresh' 启用零弹窗 rclone mount；若使用官方 colab drivemount，请确认已完成 dfs_ephemeral 浏览器授权弹窗。${C_RESET}"
+        if [[ "$created_fresh_vm" -eq 1 ]]; then
+          echo "${C_YELLOW}[自动回收] 正在立即释放刚分配的空闲 GPU 实例以防扣费...${C_RESET}"
+          stop_colab_instance || true
+        fi
+        read -r -p "按回车返回主菜单..." _
+        return
+      fi
     fi
   fi
 

@@ -96,19 +96,23 @@ env["BROWSER"] = "/usr/bin/false"
 if adc_override:
     env["GOOGLE_APPLICATION_CREDENTIALS"] = adc_override
 
+split_stderr = os.environ.get("COLABD_PROBE_SPLIT_STDERR") == "1"
+
 try:
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+        stderr=subprocess.PIPE if split_stderr else subprocess.STDOUT,
         text=True,
         env=env,
         start_new_session=True,
     )
-    out, _ = proc.communicate(timeout=float(timeout_s))
+    out, err = proc.communicate(timeout=float(timeout_s))
     if out:
         sys.stdout.write(out)
+    if split_stderr and err:
+        sys.stderr.write(err)
     sys.exit(proc.returncode)
 except subprocess.TimeoutExpired:
     try:
@@ -130,6 +134,23 @@ except Exception as exc:
 PY
 }
 
+resolve_colab_oauth_python() {
+  local colab_bin="${1:-}"
+  if [[ -z "$colab_bin" ]]; then
+    colab_bin="$(resolve_colab_bin 2>/dev/null || true)"
+  fi
+  [[ -z "$colab_bin" || ! -f "$colab_bin" ]] && return 1
+  grep -q 'colab_cli' "$colab_bin" 2>/dev/null || return 1
+
+  local colab_py=""
+  colab_py="$(resolve_colab_python "$colab_bin" 2>/dev/null || true)"
+  if [[ -n "$colab_py" && -x "$colab_py" ]] && "$colab_py" -c "import colab_cli, google_auth_oauthlib.flow" >/dev/null 2>&1; then
+    echo "$colab_py"
+    return 0
+  fi
+  return 1
+}
+
 # Prints FIELD_SEP-delimited row: email \x1f scope_checked \x1f missing_req_csv \x1f missing_opt_csv \x1f scopes_csv
 probe_colab_identity_and_scopes() {
   local auth_mode="$1"
@@ -138,13 +159,50 @@ probe_colab_identity_and_scopes() {
   local adc_file_override="${4:-}"
 
   local out=""
+  local probe_err=""
+  local err_dir="${STATE_DIR:-}"
+  if [[ -z "$err_dir" || ! -d "$err_dir" ]]; then
+    err_dir="${TMPDIR:-/tmp}"
+  fi
+  err_dir="${err_dir%/}"
+  local probe_err_file=""
+  probe_err_file="$(mktemp "${err_dir}/probe_whoami_err.XXXXXX" 2>/dev/null || true)"
   local probe_rc=0
-  if [[ -n "$adc_file_override" ]]; then
-    out="$(COLABD_PROBE_ADC_FILE="$adc_file_override" probe_colab_command "$auth_mode" "$acct" "$timeout_sec" whoami 2>/dev/null)" || probe_rc=$?
+  if [[ -n "$probe_err_file" ]]; then
+    if [[ -n "$adc_file_override" ]]; then
+      out="$(COLABD_PROBE_SPLIT_STDERR=1 COLABD_PROBE_ADC_FILE="$adc_file_override" probe_colab_command "$auth_mode" "$acct" "$timeout_sec" whoami 2>"$probe_err_file")" || probe_rc=$?
+    else
+      out="$(COLABD_PROBE_SPLIT_STDERR=1 probe_colab_command "$auth_mode" "$acct" "$timeout_sec" whoami 2>"$probe_err_file")" || probe_rc=$?
+    fi
+    probe_err="$(cat "$probe_err_file" 2>/dev/null || true)"
+    rm -f "$probe_err_file"
   else
-    out="$(probe_colab_command "$auth_mode" "$acct" "$timeout_sec" whoami 2>/dev/null)" || probe_rc=$?
+    if [[ -n "$adc_file_override" ]]; then
+      out="$(COLABD_PROBE_ADC_FILE="$adc_file_override" probe_colab_command "$auth_mode" "$acct" "$timeout_sec" whoami 2>/dev/null)" || probe_rc=$?
+    else
+      out="$(probe_colab_command "$auth_mode" "$acct" "$timeout_sec" whoami 2>/dev/null)" || probe_rc=$?
+    fi
   fi
   if [[ "$probe_rc" -ne 0 ]]; then
+    if [[ "$probe_rc" -ne 124 && "$auth_mode" == "oauth2" ]]; then
+      local direct_row=""
+      if direct_row="$(account_store oauth-inspect-active --timeout "$timeout_sec" 2>/dev/null)" && [[ -n "$direct_row" ]]; then
+        printf '%s\n' "$direct_row"
+        return 0
+      fi
+      local combined_probe_out="${out}"
+      if [[ -n "$probe_err" ]]; then
+        combined_probe_out="${combined_probe_out}
+${probe_err}"
+      fi
+      local combined_probe_lower=""
+      combined_probe_lower="$(printf '%s' "$combined_probe_out" | tr '[:upper:]' '[:lower:]')"
+      case "$combined_probe_lower" in
+        *"invalid_scope"*|*"invalid scope"*)
+          echo "invalid_scope: colab whoami 刷新 6 项必需权限域失败，请确认已全选所有 OAuth2 复选框" >&2
+          ;;
+      esac
+    fi
     return "$probe_rc"
   fi
 
@@ -153,7 +211,22 @@ probe_colab_identity_and_scopes() {
     adc_for_parse="$(colab_adc_credentials_path "$acct" 2>/dev/null || true)"
   fi
 
-  printf '%s' "$out" | account_store parse-whoami "$auth_mode" - --adc-file "$adc_for_parse"
+  local parsed_row=""
+  parsed_row="$(printf '%s' "$out" | account_store parse-whoami "$auth_mode" - --adc-file "$adc_for_parse")"
+
+  # colab whoami downscopes OAuth2 refresh to the 6 PUBLIC_SCOPES, hiding full `drive` scope even
+  # when the underlying refresh_token carries it. Probe the refresh_token directly for full drive!
+  if [[ "$auth_mode" == "oauth2" && -n "$parsed_row" ]]; then
+    local p_email="" p_chk="" p_mreq="" p_mopt="" p_scopes=""
+    IFS="$FIELD_SEP" read -r p_email p_chk p_mreq p_mopt p_scopes <<< "$parsed_row"
+    if [[ "$p_chk" == "1" && ",${p_mopt}," == *",https://www.googleapis.com/auth/drive,"* ]]; then
+      if account_store oauth-check-drive-scope --timeout "$timeout_sec" >/dev/null 2>&1; then
+        parsed_row="$(printf '%s' "$out" | account_store parse-whoami "$auth_mode" - --adc-file "$adc_for_parse" --extra-scope "https://www.googleapis.com/auth/drive")"
+      fi
+    fi
+  fi
+
+  printf '%s\n' "$parsed_row"
 }
 
 _has_local_auth_credentials() {
@@ -198,7 +271,7 @@ format_short_scopes() {
 _sessions_output_indicates_auth_error() {
   local txt="${1:-}"
   case "$txt" in
-    *"No valid default credentials found"*|*"Not authenticated"*|*"ACCESS_TOKEN_SCOPE_INSUFFICIENT"*|*"HTTP 403"*|*"HTTP 401"*|*"Unauthorized"*)
+    *"No valid default credentials found"*|*"Not authenticated"*|*"ACCESS_TOKEN_SCOPE_INSUFFICIENT"*|*"invalid_scope"*|*"HTTP 403"*|*"HTTP 401"*|*"Unauthorized"*)
       return 0
       ;;
   esac
@@ -643,13 +716,23 @@ _authenticate_and_save_account() {
       echo "${C_CYAN}[准备授权] 正在清除本地活跃 OAuth 2.0 令牌以便拉起完整权限勾选页...${C_RESET}"
       account_store oauth-clear-active >/dev/null 2>&1 || true
 
-      echo "${C_CYAN}[OAuth 2.0 授权] 请打开下方链接登录目标 Google 账号，务必勾选【Colab / 邮箱 / Google Drive】全部复选框，然后粘贴授权码：${C_RESET}"
-      # NEVER redirect stdout/stderr here: real colab prints the URL to stderr and input() prompt to stdout!
-      # OAUTHLIB_RELAX_TOKEN_SCOPE=1 prevents oauthlib from crashing before colabd inspects missing scopes.
-      if [[ "$supports_whoami" -eq 1 ]]; then
-        OAUTHLIB_RELAX_TOKEN_SCOPE=1 "$colab_bin" --config "$tmp_sess" --auth oauth2 whoami || true
+      echo "${C_CYAN}[OAuth 2.0 授权] 请打开下方链接登录目标 Google 账号，务必勾选【全部复选框 (建议点击「全选」)：Colab / Google Cloud / Google Drive / 个人资料与邮箱】，然后粘贴授权码：${C_RESET}"
+      # Use colabd's 7-scope OAuth2 remote flow (6 PUBLIC_SCOPES + full drive) when real google-colab-cli is
+      # installed so a single CLI login unlocks verification-free VM startup & cloud-drive expansion.
+      local oauth_py=""
+      if [[ "${COLABD_USE_NATIVE_OAUTH_LOGIN:-0}" != "1" ]] && oauth_py="$(resolve_colab_oauth_python "$colab_bin" 2>/dev/null)"; then
+        # NEVER redirect stdout/stderr to /dev/null here: interactive OAuth prompts & local-server URLs
+        # must remain visible to the user (--quiet suppresses only the trailing storage-kind token).
+        COLAB_CLI_CONFIG_DIR="$COLAB_CLI_CONFIG_DIR" \
+          "$oauth_py" "${COLABD_LIB_DIR}/account_store.py" oauth-login --colab-config-dir "$COLAB_CLI_CONFIG_DIR" --quiet || true
       else
-        OAUTHLIB_RELAX_TOKEN_SCOPE=1 "$colab_bin" --config "$tmp_sess" --auth oauth2 sessions || true
+        # NEVER redirect stdout/stderr here: real colab prints the URL to stderr and input() prompt to stdout!
+        # OAUTHLIB_RELAX_TOKEN_SCOPE=1 prevents oauthlib from crashing before colabd inspects missing scopes.
+        if [[ "$supports_whoami" -eq 1 ]]; then
+          OAUTHLIB_RELAX_TOKEN_SCOPE=1 "$colab_bin" --config "$tmp_sess" --auth oauth2 whoami || true
+        else
+          OAUTHLIB_RELAX_TOKEN_SCOPE=1 "$colab_bin" --config "$tmp_sess" --auth oauth2 sessions || true
+        fi
       fi
 
       if ! account_store oauth-has-active >/dev/null 2>&1; then
@@ -665,7 +748,7 @@ _authenticate_and_save_account() {
         rm -f "$backup_file" "$tmp_sess" "${tmp_sess}.lock"
         return 1
       fi
-      echo "${C_CYAN}[ADC 授权] 正在拉起 gcloud ADC 登录 (自动附带完整 colaboratory 权限域)...${C_RESET}"
+      echo "${C_CYAN}[ADC 授权] 正在拉起 gcloud ADC 登录 (自动附带完整 colaboratory 与 Google Drive 权限域)...${C_RESET}"
       if ! gcloud auth application-default login --scopes="$ADC_SCOPES"; then
         echo "${C_RED}[失败] gcloud ADC 登录未完成或被取消。${C_RESET}"
         rm -f "$backup_file" "$tmp_sess" "${tmp_sess}.lock"
@@ -684,8 +767,13 @@ _authenticate_and_save_account() {
     # Validate identity and granted scopes using isolated $tmp_sess (NEVER touching ~/.config/colab-cli/sessions.json!)
     local w_tsv=""
     local adc_probe_arg=""
+    local tmp_probe_err="${STATE_DIR}/login_probe_err.$$.txt"
+    : > "$tmp_probe_err"
     [[ "$mode" == "adc" ]] && adc_probe_arg="$tmp_adc"
-    w_tsv="$(COLABD_PROBE_SESSIONS_FILE="$tmp_sess" probe_colab_identity_and_scopes "$mode" "" "$COLABD_AUTH_PROBE_TIMEOUT" "$adc_probe_arg" 2>/dev/null || true)"
+    w_tsv="$(COLABD_PROBE_SESSIONS_FILE="$tmp_sess" probe_colab_identity_and_scopes "$mode" "" "$COLABD_AUTH_PROBE_TIMEOUT" "$adc_probe_arg" 2>"$tmp_probe_err" || true)"
+    local probe_err_txt=""
+    probe_err_txt="$(cat "$tmp_probe_err" 2>/dev/null || true)"
+    rm -f "$tmp_probe_err"
 
     local new_email="" scope_checked="0" missing_req="" missing_opt="" all_scopes=""
     if [[ -n "$w_tsv" ]]; then
@@ -702,12 +790,14 @@ _authenticate_and_save_account() {
       echo "${C_RED}[权限域校验未通过] 本次授权缺少必需权限，已拦截入库！${C_RESET}"
       if [[ -n "$missing_req" ]]; then
         echo "  缺失必需权限域 : ${C_RED}$(format_short_scopes "$missing_req")${C_RESET}"
+      elif [[ "$probe_err_txt" == *"invalid_scope"* ]]; then
+        echo "  缺失必需权限域 : ${C_RED}刷新 google-colab-cli 必需的 6 项权限域失败 (invalid_scope)${C_RESET}"
       fi
-      if [[ -z "$new_email" ]]; then
+      if [[ -z "$new_email" && "$probe_err_txt" != *"invalid_scope"* ]]; then
         echo "  缺失账号邮箱   : ${C_RED}无法从 token 读取 userinfo.email，无法建立唯一账号 ID${C_RESET}"
       fi
       if [[ "$mode" == "oauth2" ]]; then
-        echo "  原因说明       : 在 Google 细粒度授权页漏勾了 Colab 或邮箱复选框，会导致后续全部请求报 403。"
+        echo "  原因说明       : google-colab-cli 每次刷新令牌都会请求全部 6 项必需权限 (openid / userinfo.profile / userinfo.email / cloud-platform / colaboratory / drive.file)；漏勾任意一项（例如 Google Cloud 或 Google Drive）都会导致 HTTP 400 invalid_scope 或 403。请在授权页点击「全选」。"
       else
         echo "  原因说明       : ADC 凭证缺少 colaboratory / cloud-platform 权限域，需带 --scopes 重新登录。"
       fi
@@ -761,13 +851,13 @@ _authenticate_and_save_account() {
       return 1
     fi
 
-    # 3. Recommended optional scopes warning (e.g., drive.file)
+    # 3. Recommended optional scopes warning (full `drive` scope for verification-free cloud-drive expansion)
     if [[ "$scope_checked" == "1" && -n "$missing_opt" ]]; then
       echo ""
       echo "${C_YELLOW}[权限提示] 账号 '${new_email}' 缺少推荐权限域: $(format_short_scopes "$missing_opt")${C_RESET}"
-      echo "  说明: 未授予 Google Drive 权限 (drive.file) 时将无法挂载云盘缓存权重（纯本地模式仍可用）。"
+      echo "  说明: 纯本地模式 (local_nvme) 无需此权限且完全免验证；若需在云盘扩容模式 (nvme_engram/drive_engram/drive_full) 下免验证直传与 rclone 挂载，请授予完整 Google Drive (drive) 权限。"
       if [[ "$interactive_retry" == "1" ]]; then
-        read -r -p "是否立即重新授权以补齐全部权限? [Y/n]: " opt_retry
+        read -r -p "是否立即重新授权以补齐完整免验证云盘权限? [Y/n]: " opt_retry
         if [[ ! "${opt_retry:-Y}" =~ ^[Nn]$ ]]; then
           continue
         fi
@@ -1243,11 +1333,13 @@ do_remote_gcp_auth() {
   fi
   if is_bg_running; then
     echo "${C_YELLOW}[提示] 当前远端 Jupyter 内核正被推理守护进程占用，无法在运行中并发执行 colab auth。${C_RESET}"
-    read -r -p "是否开启【每次启动实例时自动执行 colab auth】开关 (下次启动/重启时将在拉起模型前注入)? [Y/n]: " auto_yn
-    if [[ ! "${auto_yn:-Y}" =~ ^[Nn]$ ]]; then
+    echo "${C_DIM}[说明] 纯本地模式 (local_nvme) 无需开启此开关；云盘扩容模式也会按需自动静默注入凭证。${C_RESET}"
+    echo "${C_DIM}       开启 AUTO_GCP_AUTH=1 会写入本地配置并在每次新开实例时都尝试注入 GCP/Drive 凭证（若本地账号未含完整 drive 权限将弹出交互式验证）。${C_RESET}"
+    read -r -p "是否永久开启【每次启动实例时自动执行 colab auth】开关 (AUTO_GCP_AUTH=1)? [y/N]: " auto_yn
+    if [[ "${auto_yn:-N}" =~ ^[Yy]$ ]]; then
       AUTO_GCP_AUTH="1"
       save_config
-      echo "${C_GREEN}[已开启] 后续启动实例时将自动执行远端 GCP 授权。${C_RESET}"
+      echo "${C_GREEN}[已开启] 后续启动实例时将自动注入远端 GCP / Drive 凭证。${C_RESET}"
     fi
     return 0
   fi
@@ -1255,20 +1347,22 @@ do_remote_gcp_auth() {
   local target="${ACTIVE_SESSION_NAME:-$SESSION_NAME}"
   if ! colab_session_is_active "$COLAB_AUTH_MODE" "$ACTIVE_ACCOUNT" "$target"; then
     echo "${C_YELLOW}[提示] 当前会话 '${target}' 尚未运行，无法立即向远端 VM 注入凭证。${C_RESET}"
-    read -r -p "是否开启【每次启动实例时自动执行 colab auth】开关? [Y/n]: " auto_yn
-    if [[ ! "${auto_yn:-Y}" =~ ^[Nn]$ ]]; then
+    echo "${C_DIM}[说明] 纯本地模式 (local_nvme) 无需开启此开关；云盘扩容模式也会按需自动静默注入凭证。${C_RESET}"
+    echo "${C_DIM}       开启 AUTO_GCP_AUTH=1 会写入本地配置并在每次新开实例时都尝试注入 GCP/Drive 凭证（若本地账号未含完整 drive 权限将弹出交互式验证）。${C_RESET}"
+    read -r -p "是否永久开启【每次启动实例时自动执行 colab auth】开关 (AUTO_GCP_AUTH=1)? [y/N]: " auto_yn
+    if [[ "${auto_yn:-N}" =~ ^[Yy]$ ]]; then
       AUTO_GCP_AUTH="1"
       save_config
-      echo "${C_GREEN}[已开启] 后续启动实例时将自动执行远端 GCP 授权。${C_RESET}"
+      echo "${C_GREEN}[已开启] 后续启动实例时将自动注入远端 GCP / Drive 凭证。${C_RESET}"
     fi
     return 0
   fi
 
-  echo "${C_CYAN}[远端授权] 正在为账号 '$(format_account_label "$ACTIVE_ACCOUNT" "$COLAB_AUTH_MODE" "$AUTH_NOTE")' 执行 colab auth -s ${target} ...${C_RESET}"
+  echo "${C_CYAN}[远端授权] 正在为账号 '$(format_account_label "$ACTIVE_ACCOUNT" "$COLAB_AUTH_MODE" "$AUTH_NOTE")' 注入远端 GCP / Drive 凭证 (colab auth -s ${target})...${C_RESET}"
   if colab_cli auth -s "$target"; then
-    echo "${C_GREEN}[成功] 远端会话 '${target}' 已完成 GCP 服务鉴权！${C_RESET}"
+    echo "${C_GREEN}[成功] 远端会话 '${target}' 已完成 GCP / Drive 服务鉴权！${C_RESET}"
   else
-    echo "${C_RED}[失败] 远端 GCP 授权执行失败，请确认本地账号具备对应权限。${C_RESET}"
+    echo "${C_RED}[失败] 远端 GCP / Drive 授权执行失败，请确认本地账号具备对应权限。${C_RESET}"
   fi
 }
 
