@@ -1196,8 +1196,9 @@ action_start_or_restart() {
         ran_gcp_auth=1
         echo "${C_GREEN}[免验证凭证] 已从本地单次登录凭证静默注入远端 Google Drive 权限 (0 交互、不落 history 日志)。${C_RESET}"
       elif [[ "$silent_prov_rc" -eq 3 ]]; then
-        echo "${C_YELLOW}[免验证提示] 当前本地账号尚未授予完整 Google Drive 权限域 (drive)，无法静默免验证注入云盘凭证。${C_RESET}"
-        echo "${C_DIM}  一次性升级: 运行 'colabd auth refresh' 勾选全部权限后，以后每次新开实例（含云盘扩容）均将 100% 免验证。${C_RESET}"
+        echo "${C_YELLOW}[免验证提示] 当前本地账号未含完整 Google Drive 权限域 (drive)，将按需使用 Colab 官方云盘授权。${C_RESET}"
+        echo "${C_DIM}  说明: Google 限制默认 Cloud SDK 客户端 (764086051850) 申请完整 drive 权限（直接申请会触发「此应用已被阻止」）。${C_RESET}"
+        echo "${C_DIM}  如需云盘扩容全程免验证: 将自建 Desktop OAuth 客户端 JSON 放至 ~/.colab-cli-oauth-config.json 后执行 'colabd auth refresh'。${C_RESET}"
       elif [[ "$silent_prov_rc" -eq 5 ]]; then
         echo "${C_YELLOW}[免验证提示] 本地账号已含完整 drive 权限，但默认 Cloud SDK 客户端 (764086051850) 调用 drive.googleapis.com 需要 GCP Quota Project (HTTP 403)。${C_RESET}"
         echo "${C_DIM}  一次性配置: 进设置 [12]->[6] 填写已启用 Google Drive API 的免费 GCP 项目 ID (DRIVE_QUOTA_PROJECT)，或将自建 Desktop OAuth 客户端 JSON 放至 ~/.colab-cli-oauth-config.json。${C_RESET}"
@@ -1282,7 +1283,7 @@ action_start_or_restart() {
           if [[ "$silent_prov_rc" -eq 5 ]]; then
             echo "${C_YELLOW}  原因: 默认 Cloud SDK 客户端 (764086051850) 需在设置 [12]->[6] 配置已启用 Drive API 的 GCP 项目 ID (DRIVE_QUOTA_PROJECT)，或使用自建 Desktop OAuth 客户端 (~/.colab-cli-oauth-config.json)。${C_RESET}"
           else
-            echo "${C_YELLOW}  请先执行一次 'colabd auth refresh' 勾选全部权限（含完整 Google Drive）并确认 Drive API 可用，或在设置 [12] 将挂载方式改为 auto / colab。${C_RESET}"
+            echo "${C_YELLOW}  说明: 默认 Cloud SDK 客户端受 Google 限制无法直接申请完整 drive 权限；请将自建 Desktop OAuth 客户端 JSON 放至 ~/.colab-cli-oauth-config.json 后执行 'colabd auth refresh'，或在设置 [12] 将挂载方式改为 auto / colab。${C_RESET}"
           fi
           if [[ "$created_fresh_vm" -eq 1 ]]; then
             echo "${C_YELLOW}[自动回收] 正在立即释放刚分配的空闲 GPU 实例以防扣费...${C_RESET}"
@@ -1301,7 +1302,7 @@ action_start_or_restart() {
       # Real `colab drivemount` returns exit code 0 even when drive.mount() raises in the kernel; always verify!
       if ! verify_remote_drive_mounted "$SESSION_NAME"; then
         echo "${C_RED}[错误] 当前扩容拓扑 (${effective_storage}) 依赖 Google Drive，但未检测到有效的 /content/drive/MyDrive 挂载。${C_RESET}"
-        echo "${C_YELLOW}  说明: 建议配置 DRIVE_QUOTA_PROJECT（或自建 OAuth 客户端）并执行一次 'colabd auth refresh' 启用零弹窗 rclone mount；若使用官方 colab drivemount，请确认已完成 dfs_ephemeral 浏览器授权弹窗。${C_RESET}"
+        echo "${C_YELLOW}  说明: 如需零弹窗 rclone mount，请将自建 Desktop OAuth 客户端 JSON 放至 ~/.colab-cli-oauth-config.json 后执行一次 'colabd auth refresh'；若使用官方 colab drivemount，请确认已完成 dfs_ephemeral 浏览器授权弹窗。${C_RESET}"
         if [[ "$created_fresh_vm" -eq 1 ]]; then
           echo "${C_YELLOW}[自动回收] 正在立即释放刚分配的空闲 GPU 实例以防扣费...${C_RESET}"
           stop_colab_instance || true

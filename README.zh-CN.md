@@ -94,7 +94,7 @@ colabd
 | `rclone` | 强制静默 `rclone mount`（零交互弹窗，要求本地账号已通过 `colabd auth login` / `refresh` 授予完整 `drive` 权限） |
 | `colab` | 使用官方 `colab drivemount`（`dfs_ephemeral` 浏览器授权挂载 DriveFS） |
 
-> **云盘零弹窗免验证说明：** 使用 `google-colab-cli` 默认 Cloud SDK 客户端 (`764086051850-...`) 调用 `drive.googleapis.com` 时，Google 服务端要求附带 `X-Goog-User-Project` 配额项目头。若需云盘扩容全程免验证，只需在设置 `[12] -> [6]` 配置一个已启用 Google Drive API 的免费 GCP 项目 ID (`DRIVE_QUOTA_PROJECT`)，或将自建 Desktop OAuth 客户端 JSON 放至 `~/.colab-cli-oauth-config.json`。纯本地高速盘模式 (`STORAGE_MODE=local_nvme`) 无需任何云盘或 GCP 配置。
+> **OAuth 与云盘零弹窗免验证说明：** Google 安全策略会拦截默认 Cloud SDK 客户端 (`764086051850-...`) 直接申请完整 `https://www.googleapis.com/auth/drive` 权限（「此应用已被阻止」），因此 `colabd auth login` 在默认客户端下仅申请官方放行的 6 项 `google-colab-cli` 标准权限（含 `drive.file`），纯本地高速盘模式 (`STORAGE_MODE=local_nvme`) 开箱即用且零弹窗；需要云盘扩容时会自动按需走 Colab 官方授权。若希望**单次本地登录即可云盘扩容全程免验证直传与静默 `rclone mount`**，只需在 Google Cloud Console 创建自建 Desktop OAuth 客户端（启用 Google Drive API 并将自己加入 OAuth 同意屏幕测试用户），将下载的 JSON 放至 `~/.colab-cli-oauth-config.json` 后执行 `colabd auth refresh` 即可（使用默认客户端在远端交互授权后调用 Drive API 时，仍可在设置 `[12] -> [6]` 配置 `DRIVE_QUOTA_PROJECT`）。
 
 ## 命令行子命令
 

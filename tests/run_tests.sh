@@ -497,7 +497,9 @@ assert stat.S_IMODE((adc_dir / "adc.json").stat().st_mode) == 0o600
 assert run_store("resolve-id", str(accts), "corp@example.com").stdout.strip() == "adc:corp@example.com"
 
 # Scope parser aligns OAuth2 required scopes to all 6 google-colab-cli PUBLIC_SCOPES,
-# flags full `drive` as optional/recommended, and accepts OIDC short 'email' / 'profile' scopes.
+# does NOT flag full `drive` on default Cloud SDK logins (Google blocks it on 764086051850),
+# flags full `drive` as optional when `--expect-full-drive` is passed (custom OAuth client),
+# and accepts OIDC short 'email' / 'profile' scopes.
 whoami_missing_colab = """Auth provider: oauth2
 Email:         bob@example.com
 Scopes:
@@ -511,7 +513,10 @@ assert "colaboratory" in parsed[2]
 assert "cloud-platform" in parsed[2]
 assert "drive.file" in parsed[2]
 assert "userinfo.profile" in parsed[2]
-assert "https://www.googleapis.com/auth/drive" in parsed[3]
+assert parsed[3] == ""
+
+parsed_exp = run_store("parse-whoami", "oauth2", "-", "--expect-full-drive", stdin_text=whoami_missing_colab).stdout.strip().split("\x1f")
+assert "https://www.googleapis.com/auth/drive" in parsed_exp[3]
 
 whoami_short_aliases = """Auth provider: oauth2
 Email:         short@example.com
@@ -527,10 +532,14 @@ parsed_short = run_store("parse-whoami", "oauth2", "-", stdin_text=whoami_short_
 assert parsed_short[0] == "short@example.com"
 assert parsed_short[1] == "1"
 assert parsed_short[2] == "", f"Short 'email'/'profile' scopes should satisfy OAuth2 required scopes, got {parsed_short}"
-assert parsed_short[3] == "https://www.googleapis.com/auth/drive"
+assert parsed_short[3] == ""
+
+parsed_short_exp = run_store("parse-whoami", "oauth2", "-", "--expect-full-drive", stdin_text=whoami_short_aliases).stdout.strip().split("\x1f")
+assert parsed_short_exp[2] == ""
+assert parsed_short_exp[3] == "https://www.googleapis.com/auth/drive"
 
 parsed_short_full = run_store(
-    "parse-whoami", "oauth2", "-", "--extra-scope", "https://www.googleapis.com/auth/drive",
+    "parse-whoami", "oauth2", "-", "--expect-full-drive", "--extra-scope", "https://www.googleapis.com/auth/drive",
     stdin_text=whoami_short_aliases,
 ).stdout.strip().split("\x1f")
 assert parsed_short_full[2] == ""
@@ -807,6 +816,9 @@ cat > "${MULTI_BOX}/mockbin/gcloud" <<'MOCKGCLOUD'
 #!/usr/bin/env bash
 set -euo pipefail
 mkdir -p "${CLOUDSDK_CONFIG}"
+if [[ -n "${MOCK_CALL_LOG:-}" ]]; then
+  printf 'GCLOUD %s\n' "$*" >> "${MOCK_CALL_LOG}"
+fi
 if [[ "${1:-}" == "auth" && "${2:-}" == "application-default" && "${3:-}" == "revoke" ]]; then
   rm -f "${CLOUDSDK_CONFIG}/application_default_credentials.json"
   exit 0
@@ -1195,7 +1207,8 @@ MOCKREALCOLAB
   rm -rf "$STATE_DIR"
 SH_REGRESS
 
-# 6a-3. Verify do_remote_gcp_auth defaults to [y/N] (Enter keeps AUTO_GCP_AUTH=0), ADC_SCOPES includes full drive,
+# 6a-3. Verify do_remote_gcp_auth defaults to [y/N] (Enter keeps AUTO_GCP_AUTH=0), ADC_SCOPES excludes
+#       blocked full `drive` on default client while ADC_FULL_DRIVE_SCOPES includes it for custom clients,
 #       DRIVE_MOUNT_MODE validates & persists, and verify_remote_drive_mounted requires a real mountpoint
 PATH="${MULTI_BOX}/mockbin:$PATH" bash --noprofile --norc -c "
   set -euo pipefail
@@ -1207,8 +1220,13 @@ PATH="${MULTI_BOX}/mockbin:$PATH" bash --noprofile --norc -c "
   source '${ROOT_DIR}/lib/lifecycle.sh'
   load_config
 
-  # ADC_SCOPES must include full Drive scope for single-login verification-free expansion
-  [[ \",\$ADC_SCOPES,\" == *\",https://www.googleapis.com/auth/drive,\"* ]]
+  # Default ADC_SCOPES must NOT include restricted full Drive scope (triggers 'This app is blocked' on 764086051850);
+  # ADC_FULL_DRIVE_SCOPES carries full Drive for custom Desktop OAuth clients (--client-id-file).
+  if [[ \",\$ADC_SCOPES,\" == *\",https://www.googleapis.com/auth/drive,\"* ]]; then
+    echo 'Default ADC_SCOPES must not include restricted https://www.googleapis.com/auth/drive!' >&2
+    exit 1
+  fi
+  [[ \",\$ADC_FULL_DRIVE_SCOPES,\" == *\",https://www.googleapis.com/auth/drive,\"* ]]
 
   # DRIVE_MOUNT_MODE default, persistence, and validation
   [[ \"\$DRIVE_MOUNT_MODE\" == 'auto' ]]
@@ -1271,6 +1289,42 @@ PYM
 
   rm -rf \"\$STATE_DIR\"
 "
+
+# 6a-4. End-to-end ADC & interactive OAuth2 default vs custom client scope regression tests:
+#   - Default `auth login --adc` MUST call gcloud WITHOUT restricted `auth/drive` and WITHOUT `--client-id-file`
+#   - Custom Desktop OAuth client (`COLABD_OAUTH_CLIENT_CONFIG`) `auth login --adc` MUST pass `--client-id-file` + `auth/drive`
+#   - Interactive `auth login --oauth2` on default 6-scope client MUST complete in 1 pass (no retry loop on missing `drive`)
+rm -f "$MOCK_NEXT_SCOPES_FILE"
+echo "adc-default@example.com" > "$MOCK_NEXT_LOGIN_FILE"
+run_colabd auth login --adc --release >/dev/null
+LAST_GCLOUD_DEF="$(grep '^GCLOUD ' "$MOCK_CALL_LOG" | tail -n 1)"
+if [[ "$LAST_GCLOUD_DEF" == *"https://www.googleapis.com/auth/drive"* || "$LAST_GCLOUD_DEF" == *"--client-id-file"* ]]; then
+  echo "Default ADC login unexpectedly passed restricted drive scope or --client-id-file: $LAST_GCLOUD_DEF" >&2
+  exit 1
+fi
+run_colabd auth remove adc:adc-default@example.com --release >/dev/null
+
+CUSTOM_CLIENT_JSON="${MULTI_BOX}/custom_desktop_client.json"
+printf '{"installed":{"client_id":"999999999-custom.apps.googleusercontent.com","client_secret":"sec","redirect_uris":["http://localhost"]}}\n' > "$CUSTOM_CLIENT_JSON"
+echo "adc-custom@example.com" > "$MOCK_NEXT_LOGIN_FILE"
+echo "openid,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/colaboratory,https://www.googleapis.com/auth/drive" > "$MOCK_NEXT_SCOPES_FILE"
+COLABD_OAUTH_CLIENT_CONFIG="$CUSTOM_CLIENT_JSON" run_colabd auth login --adc --release >/dev/null
+LAST_GCLOUD_CUST="$(grep '^GCLOUD ' "$MOCK_CALL_LOG" | tail -n 1)"
+if [[ "$LAST_GCLOUD_CUST" != *"--client-id-file=${CUSTOM_CLIENT_JSON}"* || "$LAST_GCLOUD_CUST" != *"https://www.googleapis.com/auth/drive"* ]]; then
+  echo "Custom-client ADC login did not pass --client-id-file + full drive scope: $LAST_GCLOUD_CUST" >&2
+  exit 1
+fi
+run_colabd auth remove adc:adc-custom@example.com --release >/dev/null
+
+rm -f "$MOCK_NEXT_SCOPES_FILE"
+echo "interactive-default@example.com" > "$MOCK_NEXT_LOGIN_FILE"
+INT_LOGIN_OUT="$(printf '\n' | run_colabd auth login --oauth2 2>&1)"
+printf '%s\n' "$INT_LOGIN_OUT" | grep -q '登录成功'
+if printf '%s\n' "$INT_LOGIN_OUT" | grep -q '缺少推荐权限域'; then
+  echo "Default 6-scope OAuth2 login falsely warned about missing optional drive scope: $INT_LOGIN_OUT" >&2
+  exit 1
+fi
+run_colabd auth remove interactive-default@example.com --release >/dev/null
 
 # 6b. Existing external under-scoped token -> detected as insufficient_scope -> fixed in-place via `auth refresh`
 #     WITHOUT revoking shared Cloud SDK OAuth token!

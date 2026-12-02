@@ -1269,8 +1269,9 @@ def cmd_auth(args: argparse.Namespace) -> int:
                 return EXIT_OK
             if rc == EXIT_LOCAL_DRIVE_SCOPE_MISSING:
                 print(
-                    "[colabd] 提示: 本地账号尚未包含完整 Google Drive 权限域 (drive)，无法静默注入。\n"
-                    "         执行一次 'colabd auth refresh' 勾选全部权限后，以后开新机将彻底免验证。",
+                    "[colabd] 提示: 本地账号未包含完整 Google Drive 权限域 (drive)，无法静默注入。\n"
+                    "         默认 Cloud SDK 客户端 (764086051850) 受 Google 安全策略限制无法申请完整 drive 权限；\n"
+                    "         如需开新机云盘免验证，请将自建 Desktop OAuth 客户端 JSON 放至 ~/.colab-cli-oauth-config.json 后执行 'colabd auth refresh'。",
                     file=sys.stderr,
                 )
                 if args.no_interactive:

@@ -518,8 +518,8 @@ def _start_mock_oauth_server():
 def test_account_store_6_required_scopes_and_minimal_adc_stripping() -> None:
     assert account_store.REQUIRED_SCOPES["oauth2"] == list(account_store.OAUTH2_PUBLIC_SCOPES)
     assert len(account_store.REQUIRED_SCOPES["oauth2"]) == 6
-    assert account_store.OPTIONAL_SCOPES["oauth2"] == [account_store.SCOPE_DRIVE_FULL]
-    assert account_store.SCOPE_DRIVE_FULL in account_store.OPTIONAL_SCOPES["adc"]
+    assert account_store.OPTIONAL_SCOPES["oauth2"] == []
+    assert account_store.OPTIONAL_SCOPES["adc"] == [account_store.SCOPE_EMAIL]
 
     # Missing cloud-platform & drive.file MUST both be flagged as required (not optional)
     whoami_no_cloud = """Auth provider: oauth2
@@ -533,7 +533,7 @@ Scopes:
     parsed = account_store._parse_whoami_output(whoami_no_cloud, "oauth2")
     assert account_store.SCOPE_CLOUD in parsed["missing_req"]
     assert account_store.SCOPE_DRIVE_FILE in parsed["missing_req"]
-    assert parsed["missing_opt"] == [account_store.SCOPE_DRIVE_FULL]
+    assert parsed["missing_opt"] == []
 
     # Short OIDC aliases `email` and `profile` satisfy userinfo.email and userinfo.profile
     whoami_aliases = """Auth provider: oauth2
@@ -546,12 +546,18 @@ Scopes:
   - https://www.googleapis.com/auth/colaboratory
   - https://www.googleapis.com/auth/drive.file
 """
+    # Default Cloud SDK client (expect_full_drive=False): 6 standard scopes are complete with 0 warnings!
     parsed_6 = account_store._parse_whoami_output(whoami_aliases, "oauth2")
     assert parsed_6["missing_req"] == []
-    assert parsed_6["missing_opt"] == [account_store.SCOPE_DRIVE_FULL]
+    assert parsed_6["missing_opt"] == []
+
+    # Custom Desktop OAuth client (expect_full_drive=True): flags missing full `drive` until granted!
+    parsed_6_expect = account_store._parse_whoami_output(whoami_aliases, "oauth2", expect_full_drive=True)
+    assert parsed_6_expect["missing_req"] == []
+    assert parsed_6_expect["missing_opt"] == [account_store.SCOPE_DRIVE_FULL]
 
     parsed_7 = account_store._parse_whoami_output(
-        whoami_aliases, "oauth2", extra_scopes=[account_store.SCOPE_DRIVE_FULL]
+        whoami_aliases, "oauth2", extra_scopes=[account_store.SCOPE_DRIVE_FULL], expect_full_drive=True
     )
     assert parsed_7["missing_req"] == []
     assert parsed_7["missing_opt"] == []
@@ -742,16 +748,26 @@ def test_oauth_direct_inspect_drive_scope_and_7scope_login() -> None:
             kr_login = box / "kr_login.json"
             os.environ["COLABD_KEYRING_FILE"] = str(kr_login)
             os.environ.pop("OAUTHLIB_RELAX_TOKEN_SCOPE", None)
+            os.environ.pop("COLABD_OAUTH_REQUEST_FULL_DRIVE", None)
+            default_cfg = {
+                "installed": {
+                    "client_id": account_store.DEFAULT_CLOUD_SDK_ADC_CLIENT_ID,
+                    "client_secret": "csec",
+                }
+            }
+            # 5a. Default Cloud SDK client (764086051850) MUST request ONLY the 6 verified PUBLIC_SCOPES
+            #     (NEVER restricted full `auth/drive` which triggers Google's "This app is blocked" / "此应用已被阻止"!)
             ok, store_kind = account_store.run_oauth2_remote_login(
                 colab_config_dir=str(box / "colab-cli"),
-                client_config={"installed": {"client_id": account_store.DEFAULT_CLOUD_SDK_ADC_CLIENT_ID, "client_secret": "csec"}},
+                client_config=default_cfg,
                 flow_factory=FakeFlow,
                 input_reader=lambda _p: " 4/0A-test-code ",
                 browser_opener=lambda _u: False,
                 open_browser=False,
             )
             assert ok is True and store_kind == "keyring"
-            assert captured["scopes"] == list(account_store.OAUTH2_FULL_SCOPES)
+            assert captured["scopes"] == list(account_store.OAUTH2_PUBLIC_SCOPES)
+            assert account_store.SCOPE_DRIVE_FULL not in captured["scopes"]
             assert captured["auth_url_kwargs"] == {"prompt": "consent", "token_usage": "remote"}
             assert captured["code"] == "4/0A-test-code"
             assert captured["relax_during_fetch"] == "1"
@@ -760,7 +776,26 @@ def test_oauth_direct_inspect_drive_scope_and_7scope_login() -> None:
             saved_kr = json.loads(kr_login.read_text(encoding="utf-8"))
             assert "rt-full-7" in saved_kr["google-colab-cli"]["oauth_token"]
 
-            # 6. Custom Desktop OAuth client (redirect_uris: ["http://localhost"]) MUST use run_local_server
+            # 5b. Explicit COLABD_OAUTH_REQUEST_FULL_DRIVE=1 allows opting into 7 scopes on default client
+            #     (e.g. Google Workspace admins who explicitly trusted 764086051850 in Admin Console).
+            captured.clear()
+            os.environ["COLABD_OAUTH_REQUEST_FULL_DRIVE"] = "1"
+            try:
+                ok_optin, _ = account_store.run_oauth2_remote_login(
+                    colab_config_dir=str(box / "colab-cli"),
+                    client_config=default_cfg,
+                    flow_factory=FakeFlow,
+                    input_reader=lambda _p: " 4/0A-optin-code ",
+                    browser_opener=lambda _u: False,
+                    open_browser=False,
+                )
+            finally:
+                os.environ.pop("COLABD_OAUTH_REQUEST_FULL_DRIVE", None)
+            assert ok_optin is True
+            assert captured["scopes"] == list(account_store.OAUTH2_FULL_SCOPES)
+
+            # 6. Custom Desktop OAuth client (redirect_uris: ["http://localhost"]) MUST automatically
+            #    request all 7 OAUTH2_FULL_SCOPES (including full `drive`) and use run_local_server
             #    instead of forcing REMOTE_REDIRECT_URI (which would fail with redirect_uri_mismatch),
             #    AND MUST redirect run_local_server()'s stdout URL prompt to stderr so it is never swallowed!
             captured.clear()
@@ -781,11 +816,79 @@ def test_oauth_direct_inspect_drive_scope_and_7scope_login() -> None:
                     open_browser=False,
                 )
             assert ok_custom is True
+            assert captured["scopes"] == list(account_store.OAUTH2_FULL_SCOPES)
             assert captured["local_server_kwargs"] == {"port": 0, "prompt": "consent", "open_browser": False}
             assert captured["relax_during_local_server"] == "1"
             assert "auth_url_kwargs" not in captured
             assert ls_out.getvalue() == "", f"run_local_server URL leaked to stdout: {ls_out.getvalue()!r}"
             assert "https://accounts.google.com/o/oauth2/auth?custom_local=1" in ls_err.getvalue()
+
+            # 6a. COLABD_OAUTH_REQUEST_FULL_DRIVE=0 restricts even custom clients to 6 PUBLIC_SCOPES
+            captured.clear()
+            os.environ["COLABD_OAUTH_REQUEST_FULL_DRIVE"] = "0"
+            try:
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    ok_optout, _ = account_store.run_oauth2_remote_login(
+                        colab_config_dir=str(box / "colab-cli"),
+                        client_config=custom_cfg,
+                        flow_factory=FakeFlow,
+                        open_browser=False,
+                    )
+            finally:
+                os.environ.pop("COLABD_OAUTH_REQUEST_FULL_DRIVE", None)
+            assert ok_optout is True
+            assert captured["scopes"] == list(account_store.OAUTH2_PUBLIC_SCOPES)
+
+            # 6a-2. oauth-client-info & oauth-check-drive-scope --skip-default-client
+            custom_cfg_file = box / "custom_oauth_client.json"
+            custom_cfg_file.write_text(json.dumps(custom_cfg), encoding="utf-8")
+            default_cfg_file = box / "default_oauth_client.json"
+            default_cfg_file.write_text(json.dumps(default_cfg), encoding="utf-8")
+
+            ci_parser = account_store.build_parser()
+            ci_buf1 = io.StringIO()
+            with contextlib.redirect_stdout(ci_buf1):
+                assert account_store.cmd_oauth_client_info(
+                    ci_parser.parse_args(["oauth-client-info", "--config-path", str(custom_cfg_file)])
+                ) == 0
+            assert ci_buf1.getvalue().rstrip("\r\n").split("\x1f") == ["custom", "1", str(custom_cfg_file)]
+
+            ci_buf2 = io.StringIO()
+            with contextlib.redirect_stdout(ci_buf2):
+                assert account_store.cmd_oauth_client_info(
+                    ci_parser.parse_args(["oauth-client-info", "--config-path", str(default_cfg_file)])
+                ) == 0
+            assert ci_buf2.getvalue().rstrip("\r\n").split("\x1f") == ["default", "0", ""]
+
+            kr_skip = box / "kr_skip_default.json"
+            kr_skip.write_text(
+                json.dumps(
+                    {
+                        "google-colab-cli": {
+                            "oauth_token": json.dumps(
+                                {
+                                    "client_id": account_store.DEFAULT_CLOUD_SDK_ADC_CLIENT_ID,
+                                    "client_secret": "csec",
+                                    "refresh_token": "rt-full-7",
+                                }
+                            )
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.environ["COLABD_KEYRING_FILE"] = str(kr_skip)
+            # Without --skip-default-client, checks actual refresh_token (returns 0 for rt-full-7)
+            assert account_store.cmd_oauth_check_drive_scope(
+                ci_parser.parse_args(["oauth-check-drive-scope", "--colab-config-dir", str(box / "colab-cli")])
+            ) == 0
+            # With --skip-default-client, avoids guaranteed-400 /token roundtrip on default 764086051850 client
+            assert account_store.cmd_oauth_check_drive_scope(
+                ci_parser.parse_args(
+                    ["oauth-check-drive-scope", "--skip-default-client", "--colab-config-dir", str(box / "colab-cli")]
+                )
+            ) == 1
+            os.environ["COLABD_KEYRING_FILE"] = str(kr_login)
 
             # 6b. COLABD_NO_OPEN_BROWSER=1 disables open_browser for run_local_server too, and URL still reaches stderr
             captured.clear()

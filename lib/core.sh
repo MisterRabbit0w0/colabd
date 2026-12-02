@@ -38,7 +38,8 @@ AUTH_NOTE=""
 AUTH_MISSING_REQ_SCOPES=""
 AUTH_MISSING_OPT_SCOPES=""
 
-ADC_SCOPES="openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory,https://www.googleapis.com/auth/drive"
+ADC_SCOPES="openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory"
+ADC_FULL_DRIVE_SCOPES="${ADC_SCOPES},https://www.googleapis.com/auth/drive"
 FIELD_SEP=$'\037'
 
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then

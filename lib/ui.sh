@@ -785,7 +785,7 @@ page_settings() {
         echo "  3) 切换【启动实例时自动执行远端 colab auth】开关 (当前: $( [[ "$AUTO_GCP_AUTH" == "1" ]] && echo "开启" || echo "关闭" )；纯本地模式建议关闭)"
         echo "  4) 打开完整【Colab 多账号切换 / 真登出 / 全局释放 / GCP 授权中心】"
         echo "  5) 切换云盘扩容挂载方式 (当前: ${DRIVE_MOUNT_MODE} — $(drive_mount_mode_desc "$DRIVE_MOUNT_MODE"))"
-        echo "  6) 配置 Drive API Quota Project (当前: ${DRIVE_QUOTA_PROJECT:-(未设置)}；默认客户端免验证用云盘时必填)"
+        echo "  6) 配置 Drive API Quota Project (当前: ${DRIVE_QUOTA_PROJECT:-(未设置)}；用默认客户端调 Drive API 时必填)"
         read -r -p "选择编号 [1-6，默认 4]: " ca_idx
         case "${ca_idx:-4}" in
           1)
@@ -833,9 +833,9 @@ page_settings() {
             ;;
           6)
             echo ""
-            echo "说明: 使用默认 Google Cloud SDK 客户端 (764086051850) 静默调用 drive.googleapis.com / rclone mount 时，"
+            echo "说明: 使用默认 Google Cloud SDK 客户端 (764086051850) 调用 drive.googleapis.com / rclone mount 时，"
             echo "      Google 要求附带已启用 Google Drive API 的 GCP Quota Project (X-Goog-User-Project)。"
-            echo "      若你已配置自定义 Desktop OAuth 客户端 (~/.colab-cli-oauth-config.json) 可留空。"
+            echo "      推荐将自建 Desktop OAuth 客户端 JSON 放至 ~/.colab-cli-oauth-config.json（既可避免默认客户端被拦截完整 drive 权限，也无需额外填写此项）。"
             read -r -p "输入 GCP Quota Project ID (留空保持不变，输入 CLEAR 清空) [当前: ${DRIVE_QUOTA_PROJECT:-(未设置)}]: " qp_in
             if [[ "$qp_in" == "CLEAR" ]]; then
               DRIVE_QUOTA_PROJECT=""

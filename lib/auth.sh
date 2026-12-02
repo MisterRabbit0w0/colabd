@@ -157,6 +157,7 @@ probe_colab_identity_and_scopes() {
   local acct="$2"
   local timeout_sec="${3:-$COLABD_AUTH_PROBE_TIMEOUT}"
   local adc_file_override="${4:-}"
+  local expect_full_drive="${5:-0}"
 
   local out=""
   local probe_err=""
@@ -186,7 +187,12 @@ probe_colab_identity_and_scopes() {
   if [[ "$probe_rc" -ne 0 ]]; then
     if [[ "$probe_rc" -ne 124 && "$auth_mode" == "oauth2" ]]; then
       local direct_row=""
-      if direct_row="$(account_store oauth-inspect-active --timeout "$timeout_sec" 2>/dev/null)" && [[ -n "$direct_row" ]]; then
+      if [[ "$expect_full_drive" == "1" ]]; then
+        direct_row="$(account_store oauth-inspect-active --timeout "$timeout_sec" --expect-full-drive 2>/dev/null || true)"
+      else
+        direct_row="$(account_store oauth-inspect-active --timeout "$timeout_sec" 2>/dev/null || true)"
+      fi
+      if [[ -n "$direct_row" ]]; then
         printf '%s\n' "$direct_row"
         return 0
       fi
@@ -212,16 +218,24 @@ ${probe_err}"
   fi
 
   local parsed_row=""
-  parsed_row="$(printf '%s' "$out" | account_store parse-whoami "$auth_mode" - --adc-file "$adc_for_parse")"
+  if [[ "$expect_full_drive" == "1" ]]; then
+    parsed_row="$(printf '%s' "$out" | account_store parse-whoami "$auth_mode" - --adc-file "$adc_for_parse" --expect-full-drive)"
+  else
+    parsed_row="$(printf '%s' "$out" | account_store parse-whoami "$auth_mode" - --adc-file "$adc_for_parse")"
+  fi
 
   # colab whoami downscopes OAuth2 refresh to the 6 PUBLIC_SCOPES, hiding full `drive` scope even
-  # when the underlying refresh_token carries it. Probe the refresh_token directly for full drive!
+  # when the underlying refresh_token (e.g. custom Desktop OAuth client) carries it. Probe directly!
   if [[ "$auth_mode" == "oauth2" && -n "$parsed_row" ]]; then
     local p_email="" p_chk="" p_mreq="" p_mopt="" p_scopes=""
     IFS="$FIELD_SEP" read -r p_email p_chk p_mreq p_mopt p_scopes <<< "$parsed_row"
-    if [[ "$p_chk" == "1" && ",${p_mopt}," == *",https://www.googleapis.com/auth/drive,"* ]]; then
-      if account_store oauth-check-drive-scope --timeout "$timeout_sec" >/dev/null 2>&1; then
-        parsed_row="$(printf '%s' "$out" | account_store parse-whoami "$auth_mode" - --adc-file "$adc_for_parse" --extra-scope "https://www.googleapis.com/auth/drive")"
+    if [[ "$p_chk" == "1" && ",${p_scopes}," != *",https://www.googleapis.com/auth/drive,"* ]]; then
+      if account_store oauth-check-drive-scope --skip-default-client --timeout "$timeout_sec" >/dev/null 2>&1; then
+        if [[ "$expect_full_drive" == "1" ]]; then
+          parsed_row="$(printf '%s' "$out" | account_store parse-whoami "$auth_mode" - --adc-file "$adc_for_parse" --expect-full-drive --extra-scope "https://www.googleapis.com/auth/drive")"
+        else
+          parsed_row="$(printf '%s' "$out" | account_store parse-whoami "$auth_mode" - --adc-file "$adc_for_parse" --extra-scope "https://www.googleapis.com/auth/drive")"
+        fi
       fi
     fi
   fi
@@ -707,6 +721,21 @@ _authenticate_and_save_account() {
   while true; do
     rm -f "$tmp_sess" "${tmp_sess}.lock" "$tmp_adc"
 
+    local oauth_py=""
+    oauth_py="$(resolve_colab_oauth_python "$colab_bin" 2>/dev/null || true)"
+    local oauth_client_kind="default"
+    local oauth_requests_full_drive="0"
+    local custom_oauth_cfg_path=""
+    local client_info_row=""
+    if [[ -n "$oauth_py" ]]; then
+      client_info_row="$(COLAB_CLI_CONFIG_DIR="$COLAB_CLI_CONFIG_DIR" "$oauth_py" "${COLABD_LIB_DIR}/account_store.py" oauth-client-info 2>/dev/null || true)"
+    else
+      client_info_row="$(account_store oauth-client-info 2>/dev/null || true)"
+    fi
+    if [[ -n "$client_info_row" ]]; then
+      IFS="$FIELD_SEP" read -r oauth_client_kind oauth_requests_full_drive custom_oauth_cfg_path <<< "$client_info_row"
+    fi
+
     if [[ "$mode" == "oauth2" ]]; then
       # Clear ONLY local keyring (never call Google /revoke before login: colab_cli already passes
       # prompt="consent", and revoking the shared Cloud SDK client_id would also kill gcloud ADC!)
@@ -716,16 +745,22 @@ _authenticate_and_save_account() {
       echo "${C_CYAN}[准备授权] 正在清除本地活跃 OAuth 2.0 令牌以便拉起完整权限勾选页...${C_RESET}"
       account_store oauth-clear-active >/dev/null 2>&1 || true
 
-      echo "${C_CYAN}[OAuth 2.0 授权] 请打开下方链接登录目标 Google 账号，务必勾选【全部复选框 (建议点击「全选」)：Colab / Google Cloud / Google Drive / 个人资料与邮箱】，然后粘贴授权码：${C_RESET}"
-      # Use colabd's 7-scope OAuth2 remote flow (6 PUBLIC_SCOPES + full drive) when real google-colab-cli is
-      # installed so a single CLI login unlocks verification-free VM startup & cloud-drive expansion.
-      local oauth_py=""
-      if [[ "${COLABD_USE_NATIVE_OAUTH_LOGIN:-0}" != "1" ]] && oauth_py="$(resolve_colab_oauth_python "$colab_bin" 2>/dev/null)"; then
+      # Default Cloud SDK client (764086051850) uses Google's 6 verified PUBLIC_SCOPES (including drive.file)
+      # to avoid Google's "This app is blocked" ("此应用已被阻止") block on restricted full `auth/drive`.
+      # Custom Desktop OAuth clients (~/.colab-cli-oauth-config.json) automatically request all 7 scopes.
+      if [[ "${COLABD_USE_NATIVE_OAUTH_LOGIN:-0}" != "1" && -n "$oauth_py" ]]; then
+        if [[ "$oauth_requests_full_drive" == "1" ]]; then
+          echo "${C_CYAN}[OAuth 2.0 授权] 请打开下方链接登录目标 Google 账号，务必勾选【全部复选框 (建议点击「全选」)：Colab / Google Cloud / 完整 Google Drive / 个人资料与邮箱】完成授权：${C_RESET}"
+        else
+          echo "${C_CYAN}[OAuth 2.0 授权] 请打开下方链接登录目标 Google 账号，务必勾选【全部 6 项官方复选框 (建议点击「全选」)：Colab / Google Cloud / Google Drive (drive.file) / 个人资料与邮箱】，然后粘贴授权码：${C_RESET}"
+        fi
         # NEVER redirect stdout/stderr to /dev/null here: interactive OAuth prompts & local-server URLs
         # must remain visible to the user (--quiet suppresses only the trailing storage-kind token).
         COLAB_CLI_CONFIG_DIR="$COLAB_CLI_CONFIG_DIR" \
           "$oauth_py" "${COLABD_LIB_DIR}/account_store.py" oauth-login --colab-config-dir "$COLAB_CLI_CONFIG_DIR" --quiet || true
       else
+        oauth_requests_full_drive="0"
+        echo "${C_CYAN}[OAuth 2.0 授权] 请打开下方链接登录目标 Google 账号，务必勾选【全部 6 项官方复选框 (建议点击「全选」)：Colab / Google Cloud / Google Drive (drive.file) / 个人资料与邮箱】，然后粘贴授权码：${C_RESET}"
         # NEVER redirect stdout/stderr here: real colab prints the URL to stderr and input() prompt to stdout!
         # OAUTHLIB_RELAX_TOKEN_SCOPE=1 prevents oauthlib from crashing before colabd inspects missing scopes.
         if [[ "$supports_whoami" -eq 1 ]]; then
@@ -737,6 +772,11 @@ _authenticate_and_save_account() {
 
       if ! account_store oauth-has-active >/dev/null 2>&1; then
         echo "${C_RED}[失败] OAuth 2.0 登录未完成或被取消，正在恢复原账号凭证...${C_RESET}"
+        if [[ "$oauth_client_kind" == "custom" ]]; then
+          echo "${C_DIM}  提示: 若自建 OAuth 客户端弹出「此应用已被阻止」，请确认 GCP OAuth 同意屏幕已将当前邮箱加入「测试用户」，并在「Google 尚未验证此应用」页面点击「高级 -> 转至应用」。${C_RESET}"
+        else
+          echo "${C_DIM}  提示: 若企业/学校 Google Workspace 账号仍提示「此应用已被阻止」，请改用个人 @gmail.com 账号，或联系管理员信任客户端 764086051850-6qr4p6gpi6hn506pt8ejuq83di341hur.apps.googleusercontent.com，或配置自建 ~/.colab-cli-oauth-config.json。${C_RESET}"
+        fi
         restore_oauth_swap_if_needed
         rm -f "$tmp_sess" "${tmp_sess}.lock"
         refresh_colab_auth_status "" 0 || true
@@ -748,11 +788,27 @@ _authenticate_and_save_account() {
         rm -f "$backup_file" "$tmp_sess" "${tmp_sess}.lock"
         return 1
       fi
-      echo "${C_CYAN}[ADC 授权] 正在拉起 gcloud ADC 登录 (自动附带完整 colaboratory 与 Google Drive 权限域)...${C_RESET}"
-      if ! gcloud auth application-default login --scopes="$ADC_SCOPES"; then
-        echo "${C_RED}[失败] gcloud ADC 登录未完成或被取消。${C_RESET}"
-        rm -f "$backup_file" "$tmp_sess" "${tmp_sess}.lock"
-        return 1
+      if [[ "$oauth_requests_full_drive" == "1" && -n "$custom_oauth_cfg_path" ]]; then
+        echo "${C_CYAN}[ADC 授权] 检测到自定义 OAuth 客户端 (${custom_oauth_cfg_path})，正在拉起 gcloud ADC 登录 (含 colaboratory 与完整 Google Drive 权限域)...${C_RESET}"
+        if ! gcloud auth application-default login --client-id-file="$custom_oauth_cfg_path" --scopes="$ADC_FULL_DRIVE_SCOPES"; then
+          echo "${C_RED}[失败] gcloud ADC 登录未完成或被取消。${C_RESET}"
+          rm -f "$backup_file" "$tmp_sess" "${tmp_sess}.lock"
+          return 1
+        fi
+      elif [[ "$oauth_requests_full_drive" == "1" ]]; then
+        echo "${C_CYAN}[ADC 授权] 正在拉起 gcloud ADC 登录 (含 colaboratory 与完整 Google Drive 权限域)...${C_RESET}"
+        if ! gcloud auth application-default login --scopes="$ADC_FULL_DRIVE_SCOPES"; then
+          echo "${C_RED}[失败] gcloud ADC 登录未完成或被取消。${C_RESET}"
+          rm -f "$backup_file" "$tmp_sess" "${tmp_sess}.lock"
+          return 1
+        fi
+      else
+        echo "${C_CYAN}[ADC 授权] 正在拉起 gcloud ADC 登录 (官方 colaboratory 权限域)...${C_RESET}"
+        if ! gcloud auth application-default login --scopes="$ADC_SCOPES"; then
+          echo "${C_RED}[失败] gcloud ADC 登录未完成或被取消。${C_RESET}"
+          rm -f "$backup_file" "$tmp_sess" "${tmp_sess}.lock"
+          return 1
+        fi
       fi
       local adc_src="${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}/application_default_credentials.json"
       if [[ ! -f "$adc_src" ]]; then
@@ -770,7 +826,7 @@ _authenticate_and_save_account() {
     local tmp_probe_err="${STATE_DIR}/login_probe_err.$$.txt"
     : > "$tmp_probe_err"
     [[ "$mode" == "adc" ]] && adc_probe_arg="$tmp_adc"
-    w_tsv="$(COLABD_PROBE_SESSIONS_FILE="$tmp_sess" probe_colab_identity_and_scopes "$mode" "" "$COLABD_AUTH_PROBE_TIMEOUT" "$adc_probe_arg" 2>"$tmp_probe_err" || true)"
+    w_tsv="$(COLABD_PROBE_SESSIONS_FILE="$tmp_sess" probe_colab_identity_and_scopes "$mode" "" "$COLABD_AUTH_PROBE_TIMEOUT" "$adc_probe_arg" "$oauth_requests_full_drive" 2>"$tmp_probe_err" || true)"
     local probe_err_txt=""
     probe_err_txt="$(cat "$tmp_probe_err" 2>/dev/null || true)"
     rm -f "$tmp_probe_err"
@@ -851,14 +907,19 @@ _authenticate_and_save_account() {
       return 1
     fi
 
-    # 3. Recommended optional scopes warning (full `drive` scope for verification-free cloud-drive expansion)
+    # 3. Recommended optional scopes warning (only for scopes actually requested — e.g. full `drive`
+    #    on a custom Desktop OAuth client or `userinfo.email` on ADC — never looping on default client)
     if [[ "$scope_checked" == "1" && -n "$missing_opt" ]]; then
       echo ""
       echo "${C_YELLOW}[权限提示] 账号 '${new_email}' 缺少推荐权限域: $(format_short_scopes "$missing_opt")${C_RESET}"
-      echo "  说明: 纯本地模式 (local_nvme) 无需此权限且完全免验证；若需在云盘扩容模式 (nvme_engram/drive_engram/drive_full) 下免验证直传与 rclone 挂载，请授予完整 Google Drive (drive) 权限。"
+      if [[ ",${missing_opt}," == *",https://www.googleapis.com/auth/drive,"* ]]; then
+        echo "  说明: 纯本地模式 (local_nvme) 无需完整 drive 权限；若需在云盘扩容模式 (nvme_engram/drive_engram/drive_full) 下免验证直传与 rclone 挂载，请勾选完整 Google Drive (drive) 权限。"
+      else
+        echo "  说明: 缺少可选身份权限域 ($(format_short_scopes "$missing_opt"))，建议补齐以便完整展示账号信息。"
+      fi
       if [[ "$interactive_retry" == "1" ]]; then
-        read -r -p "是否立即重新授权以补齐完整免验证云盘权限? [Y/n]: " opt_retry
-        if [[ ! "${opt_retry:-Y}" =~ ^[Nn]$ ]]; then
+        read -r -p "是否立即重新授权以补齐推荐权限? [y/N]: " opt_retry
+        if [[ "${opt_retry:-N}" =~ ^[Yy]$ ]]; then
           continue
         fi
       fi
