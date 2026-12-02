@@ -12,8 +12,10 @@ ROOT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 echo "[1/10] Checking Bash syntax and Python bytecode compilation..."
-bash -n bin/colabd lib/*.sh scripts/*.sh tests/*.sh
-python3 -m py_compile lib/*.py
+for _sh in bin/colabd lib/*.sh scripts/*.sh tests/*.sh; do
+  bash -n "$_sh"
+done
+python3 -m py_compile lib/*.py tests/*.py
 
 echo "[2/10] Testing CLI subcommands (--version, --help, models) and local installer..."
 SANDBOX="$(mktemp -d "${ROOT_DIR}/.test_sandbox.XXXXXX")"
@@ -334,6 +336,19 @@ try:
     # Confirm legacy sync-back & prefetch functions are completely removed
     assert "sync_new_shards_to_drive" not in ns
     assert "prefetch_dir_from_drive" not in ns
+
+    # Regression: non-root Linux hosts have mode 0700 /root, so Path("/root/.config/Google/DriveFS").exists()
+    # raises PermissionError unless guarded. Verify _measure_drivefs_cache_gb() returns 0.0 safely.
+    unreadable_root = box / "restricted_root"
+    unreadable_root.mkdir(parents=True, exist_ok=True)
+    orig_dfs_root = ns["DRIVEFS_CACHE_ROOT"]
+    os.chmod(unreadable_root, 0o000)
+    try:
+        ns["DRIVEFS_CACHE_ROOT"] = unreadable_root / ".config" / "Google" / "DriveFS"
+        assert ns["_measure_drivefs_cache_gb"]() == 0.0
+    finally:
+        os.chmod(unreadable_root, 0o700)
+        ns["DRIVEFS_CACHE_ROOT"] = orig_dfs_root
 
     models_dir, ram_res = ns["prepare_storage_and_deps"]()
     assert ram_res is True
@@ -1770,7 +1785,9 @@ src_cmd = ns["build_strata_source_setup_cmd"](pathlib.Path("/content/Strata/setu
 assert "--build" in src_cmd and "--gguf-dir" in src_cmd and str(local_strata) in src_cmd
 assert "--drafter" in src_cmd and src_cmd[src_cmd.index("--drafter") + 1] == "dspark"
 
-# Verify _ensure_strata_source_env skips broken python3 (like Colab 3.13 without ensurepip) and creates terminal/.venv with pip
+# Verify _ensure_strata_source_env skips broken python3 (like Colab 3.13 without ensurepip)
+# AND falls through when an earlier python passes `import venv, ensurepip` but fails `python -m venv`
+# (like Ubuntu `/usr/bin/python3` without `python3-venv` wheels).
 fake_strata = box / "work" / "Strata"
 (fake_strata / "terminal").mkdir(parents=True, exist_ok=True)
 (fake_strata / "terminal" / "setup.py").write_text("print('ok')\n")
@@ -1788,6 +1805,21 @@ finally:
 assert venv_dir == fake_strata / "terminal" / ".venv"
 assert (venv_dir / "bin" / "python").exists()
 assert subprocess.run([str(venv_dir / "bin" / "python"), "-m", "pip", "--version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+fake_strata_novenv = box / "work" / "StrataNoVenv"
+(fake_strata_novenv / "terminal").mkdir(parents=True, exist_ok=True)
+(fake_strata_novenv / "terminal" / "setup.py").write_text("print('ok')\n")
+no_venv_py = fake_bin / "python3-broken-venv"
+no_venv_py.write_text(
+    "#!/bin/sh\n"
+    "if [ \"$1\" = \"-c\" ]; then exit 0; fi\n"
+    "echo 'ensurepip is not available' >&2\n"
+    "exit 1\n"
+)
+no_venv_py.chmod(0o755)
+venv_dir2 = fake_strata_novenv / "terminal" / ".venv"
+assert ns["_try_create_venv_with_candidates"](venv_dir2, [str(no_venv_py), sys.executable]) is True
+assert ns["_venv_has_pip"](venv_dir2) is True
 
 # Verify default MAYA_PORT avoids Colab's port 8080 and dynamic port fallback skips occupied ports
 import socket as _sock

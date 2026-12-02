@@ -30,7 +30,7 @@ OAUTH_SWAP_ACTIVE=0
 OAUTH_SWAP_BACKUP_FILE=""
 OAUTH_SWAP_HAD_PREV=0
 
-# Auth probe cache: missing_cli | unauth | insufficient_scope | ok | unknown
+# Auth probe cache: missing_cli | unauth | insufficient_scope | timeout | ok | unknown
 AUTH_STATE="unknown"
 AUTH_DETAIL=""
 AUTH_EMAIL=""
@@ -41,6 +41,45 @@ AUTH_MISSING_OPT_SCOPES=""
 ADC_SCOPES="openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory"
 ADC_FULL_DRIVE_SCOPES="${ADC_SCOPES},https://www.googleapis.com/auth/drive"
 FIELD_SEP=$'\037'
+
+COLABD_CONFIG_KEYS=(
+  SESSION_NAME
+  ACTIVE_ACCOUNT
+  COLAB_AUTH_MODE
+  AUTO_ADOPT_EXTERNAL
+  AUTO_GCP_AUTH
+  GPU_TYPE
+  HIGH_MEM
+  ENGINE_TYPE
+  MODEL_PRESET
+  CUSTOM_HF_REPO
+  CUSTOM_HF_FILE
+  CUSTOM_ENGINE_FAMILY
+  MAYA_CONTEXT
+  MAYA_DRAFTING
+  STRATA_KV_FORMAT
+  STRATA_PARALLEL
+  STRATA_BUILD_FALLBACK
+  MAYA_ABLATION
+  MAYA_ABLATE_DEFAULT
+  STORAGE_MODE
+  HF_DOWNLOAD_CONCURRENCY
+  DRIVE_WRITE_MODE
+  DRIVE_MOUNT_MODE
+  DRIVE_QUOTA_PROJECT
+  EXPERT_RAM_POLICY
+  CUSTOM_MODELS_DIR
+  DRIVE_CACHE_DIR
+  TUNNEL_MODE
+  CF_TUNNEL_TOKEN
+  CF_PUBLIC_HOSTNAME
+  HF_TOKEN
+  MAYA_API_KEY
+  MAYA_PORT
+  LOCAL_BIND
+  NO_VISION
+  WEB_UI
+)
 
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
   C_RESET=$'\033[0m'
@@ -112,42 +151,10 @@ save_config() {
     umask 077
     {
       echo "# colabd local configuration (mode 0600, do not commit)"
-      printf 'SESSION_NAME=%q\n' "$SESSION_NAME"
-      printf 'ACTIVE_ACCOUNT=%q\n' "$ACTIVE_ACCOUNT"
-      printf 'COLAB_AUTH_MODE=%q\n' "$COLAB_AUTH_MODE"
-      printf 'AUTO_ADOPT_EXTERNAL=%q\n' "$AUTO_ADOPT_EXTERNAL"
-      printf 'AUTO_GCP_AUTH=%q\n' "$AUTO_GCP_AUTH"
-      printf 'GPU_TYPE=%q\n' "$GPU_TYPE"
-      printf 'HIGH_MEM=%q\n' "$HIGH_MEM"
-      printf 'ENGINE_TYPE=%q\n' "$ENGINE_TYPE"
-      printf 'MODEL_PRESET=%q\n' "$MODEL_PRESET"
-      printf 'CUSTOM_HF_REPO=%q\n' "$CUSTOM_HF_REPO"
-      printf 'CUSTOM_HF_FILE=%q\n' "$CUSTOM_HF_FILE"
-      printf 'CUSTOM_ENGINE_FAMILY=%q\n' "$CUSTOM_ENGINE_FAMILY"
-      printf 'MAYA_CONTEXT=%q\n' "$MAYA_CONTEXT"
-      printf 'MAYA_DRAFTING=%q\n' "$MAYA_DRAFTING"
-      printf 'STRATA_KV_FORMAT=%q\n' "$STRATA_KV_FORMAT"
-      printf 'STRATA_PARALLEL=%q\n' "$STRATA_PARALLEL"
-      printf 'STRATA_BUILD_FALLBACK=%q\n' "$STRATA_BUILD_FALLBACK"
-      printf 'MAYA_ABLATION=%q\n' "$MAYA_ABLATION"
-      printf 'MAYA_ABLATE_DEFAULT=%q\n' "$MAYA_ABLATE_DEFAULT"
-      printf 'STORAGE_MODE=%q\n' "$STORAGE_MODE"
-      printf 'HF_DOWNLOAD_CONCURRENCY=%q\n' "$HF_DOWNLOAD_CONCURRENCY"
-      printf 'DRIVE_WRITE_MODE=%q\n' "$DRIVE_WRITE_MODE"
-      printf 'DRIVE_MOUNT_MODE=%q\n' "$DRIVE_MOUNT_MODE"
-      printf 'DRIVE_QUOTA_PROJECT=%q\n' "$DRIVE_QUOTA_PROJECT"
-      printf 'EXPERT_RAM_POLICY=%q\n' "$EXPERT_RAM_POLICY"
-      printf 'CUSTOM_MODELS_DIR=%q\n' "$CUSTOM_MODELS_DIR"
-      printf 'DRIVE_CACHE_DIR=%q\n' "$DRIVE_CACHE_DIR"
-      printf 'TUNNEL_MODE=%q\n' "$TUNNEL_MODE"
-      printf 'CF_TUNNEL_TOKEN=%q\n' "$CF_TUNNEL_TOKEN"
-      printf 'CF_PUBLIC_HOSTNAME=%q\n' "$CF_PUBLIC_HOSTNAME"
-      printf 'HF_TOKEN=%q\n' "$HF_TOKEN"
-      printf 'MAYA_API_KEY=%q\n' "$MAYA_API_KEY"
-      printf 'MAYA_PORT=%q\n' "$MAYA_PORT"
-      printf 'LOCAL_BIND=%q\n' "$LOCAL_BIND"
-      printf 'NO_VISION=%q\n' "$NO_VISION"
-      printf 'WEB_UI=%q\n' "$WEB_UI"
+      local key=""
+      for key in "${COLABD_CONFIG_KEYS[@]}"; do
+        printf '%s=%q\n' "$key" "${!key}"
+      done
     } > "$tmp_cfg"
   )
   chmod 600 "$tmp_cfg" 2>/dev/null || true
@@ -182,9 +189,7 @@ load_config() {
       HF_DOWNLOAD_CONCURRENCY="8"
     fi
     STRATA_KV_FORMAT="$(normalize_kv_format "${STRATA_KV_FORMAT:-auto}")"
-    if [[ -z "$STRATA_KV_FORMAT" ]]; then
-      STRATA_KV_FORMAT="auto"
-    fi
+    STRATA_KV_FORMAT="${STRATA_KV_FORMAT:-auto}"
   else
     save_config
   fi
@@ -210,6 +215,75 @@ set_kv_format_validated() {
   return 0
 }
 
+# Portable process-group timeout runner shared by auth probes and self-update git calls.
+# Args: <timeout_sec> <split_stderr: 0|1> <timeout_to_stderr: 0|1> <timeout_msg> -- <cmd...>
+run_with_timeout_py() {
+  local timeout_sec="$1"
+  local split_stderr="$2"
+  local timeout_to_stderr="$3"
+  local timeout_msg="$4"
+  shift 4
+  [[ "${1:-}" == "--" ]] && shift
+
+  local host_py=""
+  host_py="$(resolve_host_python 2>/dev/null || command -v python3 2>/dev/null || true)"
+  if [[ -z "$host_py" ]]; then
+    "$@"
+    return $?
+  fi
+
+  "$host_py" - "$timeout_sec" "$split_stderr" "$timeout_to_stderr" "$timeout_msg" "$@" <<'PY'
+import os
+import signal
+import subprocess
+import sys
+
+timeout_s = float(sys.argv[1])
+split_stderr = sys.argv[2] == "1"
+timeout_to_stderr = sys.argv[3] == "1"
+timeout_msg = sys.argv[4]
+cmd = sys.argv[5:]
+
+try:
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE if split_stderr else subprocess.STDOUT,
+        start_new_session=True,
+    )
+    out, err = proc.communicate(timeout=timeout_s)
+    if out:
+        sys.stdout.buffer.write(out)
+        sys.stdout.buffer.flush()
+    if split_stderr and err:
+        sys.stderr.buffer.write(err)
+        sys.stderr.buffer.flush()
+    sys.exit(proc.returncode)
+except subprocess.TimeoutExpired:
+    for sig, wait_s in ((signal.SIGTERM, 1.0), (signal.SIGKILL, 0.0)):
+        try:
+            os.killpg(proc.pid, sig)
+        except Exception:
+            pass
+        if wait_s:
+            try:
+                proc.wait(timeout=wait_s)
+                break
+            except Exception:
+                pass
+    target = sys.stderr if timeout_to_stderr else sys.stdout
+    target.write(timeout_msg + "\n")
+    target.flush()
+    sys.exit(124)
+except Exception as exc:
+    target = sys.stderr if timeout_to_stderr else sys.stdout
+    target.write(f"{exc}\n")
+    target.flush()
+    sys.exit(1)
+PY
+}
+
 account_dir_path() {
   local acct="${1-}"
   [[ -z "$acct" ]] && return 1
@@ -226,6 +300,25 @@ colab_session_config_path() {
     fi
   fi
   echo "${COLAB_CLI_CONFIG_DIR}/sessions.json"
+}
+
+resolve_session_config_arg() {
+  local acct="${1-}"
+  local ensure_dir="${2:-0}"
+  local sess_cfg=""
+  if [[ -n "$acct" ]]; then
+    sess_cfg="$(colab_session_config_path "$acct")"
+    if [[ "$ensure_dir" == "1" ]]; then
+      mkdir -p "$(dirname "$sess_cfg")"
+      chmod 700 "$(dirname "$sess_cfg")" 2>/dev/null || true
+    fi
+  elif [[ "$COLAB_CLI_CONFIG_DIR" != "$HOME/.config/colab-cli" ]]; then
+    sess_cfg="${COLAB_CLI_CONFIG_DIR}/sessions.json"
+    if [[ "$ensure_dir" == "1" ]]; then
+      mkdir -p "$(dirname "$sess_cfg")"
+    fi
+  fi
+  printf '%s' "$sess_cfg"
 }
 
 # Strictly resolves ADC credentials path.
@@ -252,22 +345,16 @@ resolve_colab_vm_auth_python() {
   [[ -z "$colab_bin" || ! -f "$colab_bin" || ! -f "${COLABD_LIB_DIR}/colab_vm_auth.py" ]] && return 1
   grep -q 'colab_cli' "$colab_bin" 2>/dev/null || return 1
 
-  local colab_dir=""
+  local colab_dir="" cand=""
   colab_dir="$(dirname "$colab_bin")"
-  if [[ -x "${colab_dir}/python" ]] && "${colab_dir}/python" -c "import colab_cli" >/dev/null 2>&1; then
-    echo "${colab_dir}/python"
-    return 0
-  elif [[ -x "${colab_dir}/python3" ]] && "${colab_dir}/python3" -c "import colab_cli" >/dev/null 2>&1; then
-    echo "${colab_dir}/python3"
-    return 0
-  fi
-
   local shebang_py=""
   shebang_py="$(resolve_colab_python "$colab_bin" 2>/dev/null || true)"
-  if [[ -n "$shebang_py" && -x "$shebang_py" ]] && "$shebang_py" -c "import colab_cli" >/dev/null 2>&1; then
-    echo "$shebang_py"
-    return 0
-  fi
+  for cand in "${colab_dir}/python" "${colab_dir}/python3" "$shebang_py"; do
+    if [[ -n "$cand" && -x "$cand" ]] && "$cand" -c "import colab_cli" >/dev/null 2>&1; then
+      echo "$cand"
+      return 0
+    fi
+  done
   return 1
 }
 
@@ -276,19 +363,14 @@ _run_colab_vm_auth() {
   local acct="$2"
   shift 2
 
-  local colab_bin=""
+  local colab_bin="" vm_auth_py=""
   colab_bin="$(resolve_colab_bin 2>/dev/null || true)"
-  local vm_auth_py=""
   if ! vm_auth_py="$(resolve_colab_vm_auth_python "$colab_bin" 2>/dev/null)"; then
     return 127
   fi
 
   local sess_cfg=""
-  if [[ -n "$acct" ]]; then
-    sess_cfg="$(colab_session_config_path "$acct")"
-  elif [[ "$COLAB_CLI_CONFIG_DIR" != "$HOME/.config/colab-cli" ]]; then
-    sess_cfg="${COLAB_CLI_CONFIG_DIR}/sessions.json"
-  fi
+  sess_cfg="$(resolve_session_config_arg "$acct" "0")"
 
   local adc_override=""
   if [[ "$auth_mode" == "adc" && -n "$acct" ]]; then
@@ -302,16 +384,12 @@ _run_colab_vm_auth() {
   [[ -n "$sess_cfg" ]] && vm_args+=(--config "$sess_cfg")
   vm_args+=("$@")
 
-  if [[ -n "$adc_override" ]]; then
-    COLAB_CLI_CONFIG_DIR="$COLAB_CLI_CONFIG_DIR" \
-      COLABD_DRIVE_QUOTA_PROJECT="${DRIVE_QUOTA_PROJECT:-${COLABD_DRIVE_QUOTA_PROJECT:-}}" \
-      GOOGLE_APPLICATION_CREDENTIALS="$adc_override" \
-      "$vm_auth_py" "${COLABD_LIB_DIR}/colab_vm_auth.py" "${vm_args[@]}"
-  else
-    COLAB_CLI_CONFIG_DIR="$COLAB_CLI_CONFIG_DIR" \
-      COLABD_DRIVE_QUOTA_PROJECT="${DRIVE_QUOTA_PROJECT:-${COLABD_DRIVE_QUOTA_PROJECT:-}}" \
-      "$vm_auth_py" "${COLABD_LIB_DIR}/colab_vm_auth.py" "${vm_args[@]}"
-  fi
+  local env_args=(
+    "COLAB_CLI_CONFIG_DIR=${COLAB_CLI_CONFIG_DIR}"
+    "COLABD_DRIVE_QUOTA_PROJECT=${DRIVE_QUOTA_PROJECT:-${COLABD_DRIVE_QUOTA_PROJECT:-}}"
+  )
+  [[ -n "$adc_override" ]] && env_args+=("GOOGLE_APPLICATION_CREDENTIALS=${adc_override}")
+  env "${env_args[@]}" "$vm_auth_py" "${COLABD_LIB_DIR}/colab_vm_auth.py" "${vm_args[@]}"
 }
 
 colab_cli_for() {
@@ -326,14 +404,7 @@ colab_cli_for() {
   fi
 
   local sess_cfg=""
-  if [[ -n "$acct" ]]; then
-    sess_cfg="$(colab_session_config_path "$acct")"
-    mkdir -p "$(dirname "$sess_cfg")"
-    chmod 700 "$(dirname "$sess_cfg")" 2>/dev/null || true
-  elif [[ "$COLAB_CLI_CONFIG_DIR" != "$HOME/.config/colab-cli" ]]; then
-    sess_cfg="${COLAB_CLI_CONFIG_DIR}/sessions.json"
-    mkdir -p "$(dirname "$sess_cfg")"
-  fi
+  sess_cfg="$(resolve_session_config_arg "$acct" "1")"
 
   local adc_override=""
   if [[ "$auth_mode" == "adc" && -n "$acct" ]]; then
@@ -346,22 +417,20 @@ colab_cli_for() {
   # Dispatch `colab_cli auth` through lib/colab_vm_auth.py (supports silent provisioning from single local login
   # and works around google-colab-cli v0.8.0's broken `colab auth` stdin_hook).
   if [[ "${1:-}" == "auth" && "${COLABD_USE_NATIVE_COLAB_AUTH:-0}" != "1" ]]; then
-    local vm_auth_py=""
-    if vm_auth_py="$(resolve_colab_vm_auth_python "$colab_bin" 2>/dev/null)"; then
+    if resolve_colab_vm_auth_python "$colab_bin" >/dev/null 2>&1; then
       shift
       _run_colab_vm_auth "$auth_mode" "$acct" auth "$@"
       return $?
     fi
   fi
 
-  if [[ -n "$adc_override" && -n "$sess_cfg" ]]; then
-    GOOGLE_APPLICATION_CREDENTIALS="$adc_override" "$colab_bin" --config "$sess_cfg" --auth "$auth_mode" "$@"
-  elif [[ -n "$adc_override" ]]; then
-    GOOGLE_APPLICATION_CREDENTIALS="$adc_override" "$colab_bin" --auth "$auth_mode" "$@"
-  elif [[ -n "$sess_cfg" ]]; then
-    "$colab_bin" --config "$sess_cfg" --auth "$auth_mode" "$@"
+  local cli_args=()
+  [[ -n "$sess_cfg" ]] && cli_args+=(--config "$sess_cfg")
+  cli_args+=(--auth "$auth_mode" "$@")
+  if [[ -n "$adc_override" ]]; then
+    GOOGLE_APPLICATION_CREDENTIALS="$adc_override" "$colab_bin" "${cli_args[@]}"
   else
-    "$colab_bin" --auth "$auth_mode" "$@"
+    "$colab_bin" "${cli_args[@]}"
   fi
 }
 
@@ -370,8 +439,7 @@ colab_cli() {
 }
 
 colab_vm_drive_auth_ready() {
-  local sess="$1"
-  _run_colab_vm_auth "$COLAB_AUTH_MODE" "$ACTIVE_ACCOUNT" check -s "$sess" >/dev/null 2>&1
+  _run_colab_vm_auth "$COLAB_AUTH_MODE" "$ACTIVE_ACCOUNT" check -s "$1" >/dev/null 2>&1
 }
 
 colab_vm_provision_drive_auth() {
@@ -416,14 +484,21 @@ mask_secret() {
 model_registry() {
   local host_py=""
   host_py="$(resolve_host_python 2>/dev/null || command -v python3 2>/dev/null || true)"
-  if [[ -z "$host_py" ]]; then
-    return 127
-  fi
+  [[ -z "$host_py" ]] && return 127
   COLABD_ENGINE_TYPE="${ENGINE_TYPE:-auto}" \
     COLABD_CUSTOM_HF_REPO="${CUSTOM_HF_REPO:-}" \
     COLABD_CUSTOM_HF_FILE="${CUSTOM_HF_FILE:-}" \
     COLABD_CUSTOM_ENGINE_FAMILY="${CUSTOM_ENGINE_FAMILY:-}" \
     "$host_py" "${COLABD_LIB_DIR}/model_registry.py" "$@"
+}
+
+_model_field() {
+  local preset="${1:-$MODEL_PRESET}"
+  local field="$2"
+  local fallback="${3:-}"
+  local out=""
+  out="$(model_registry field "$preset" "$field" 2>/dev/null || true)"
+  echo "${out:-$fallback}"
 }
 
 resolve_effective_engine() {
@@ -447,43 +522,19 @@ engine_label() {
   esac
 }
 
-model_title() {
-  local out=""
-  out="$(model_registry field "${1:-$MODEL_PRESET}" title 2>/dev/null || true)"
-  echo "${out:-$1}"
-}
-
-model_desc() {
-  local out=""
-  out="$(model_registry field "${1:-$MODEL_PRESET}" desc 2>/dev/null || true)"
-  echo "${out:-$1}"
-}
-
-model_tier() {
-  local out=""
-  out="$(model_registry field "${1:-$MODEL_PRESET}" tier 2>/dev/null || true)"
-  echo "${out:-custom}"
-}
-
-model_requires_hf_token() {
-  local flag=""
-  flag="$(model_registry field "${1:-$MODEL_PRESET}" requires_hf_token_flag 2>/dev/null || echo "0")"
-  [[ "$flag" == "1" ]]
-}
-
-model_hf_gated_url() {
-  model_registry field "${1:-$MODEL_PRESET}" hf_gated_url 2>/dev/null || true
-}
-
-model_has_engram() {
-  local flag=""
-  flag="$(model_registry field "${1:-$MODEL_PRESET}" has_engram_flag 2>/dev/null || echo "0")"
-  [[ "$flag" == "1" ]]
-}
+model_title()                { _model_field "${1:-$MODEL_PRESET}" title "${1:-$MODEL_PRESET}"; }
+model_desc()                 { _model_field "${1:-$MODEL_PRESET}" desc "${1:-$MODEL_PRESET}"; }
+model_requires_hf_token()    { [[ "$(_model_field "${1:-$MODEL_PRESET}" requires_hf_token_flag 0)" == "1" ]]; }
+model_hf_gated_url()         { _model_field "${1:-$MODEL_PRESET}" hf_gated_url ""; }
+model_has_engram()           { [[ "$(_model_field "${1:-$MODEL_PRESET}" has_engram_flag 0)" == "1" ]]; }
+model_recommended_gpu()      { _model_field "${1:-$MODEL_PRESET}" recommended_gpu G4; }
+model_recommended_high_mem() { _model_field "${1:-$MODEL_PRESET}" high_mem_flag 1; }
+model_recommended_context()  { _model_field "${1:-$MODEL_PRESET}" recommended_context 65536; }
+model_recommended_storage()  { _model_field "${1:-$MODEL_PRESET}" recommended_storage auto; }
 
 model_total_gb() {
   local out=""
-  out="$(model_registry field "${1:-$MODEL_PRESET}" disk_gb 2>/dev/null || true)"
+  out="$(_model_field "${1:-$MODEL_PRESET}" disk_gb 120)"
   if [[ "$out" =~ ^[0-9]+$ ]]; then
     echo "$out"
   else
@@ -491,36 +542,23 @@ model_total_gb() {
   fi
 }
 
-model_recommended_gpu() {
-  local out=""
-  out="$(model_registry field "${1:-$MODEL_PRESET}" recommended_gpu 2>/dev/null || true)"
-  echo "${out:-G4}"
-}
-
-model_recommended_high_mem() {
-  local out=""
-  out="$(model_registry field "${1:-$MODEL_PRESET}" high_mem_flag 2>/dev/null || true)"
-  echo "${out:-1}"
-}
-
-model_recommended_context() {
-  local out=""
-  out="$(model_registry field "${1:-$MODEL_PRESET}" recommended_context 2>/dev/null || true)"
-  echo "${out:-65536}"
-}
-
-model_recommended_storage() {
-  local out=""
-  out="$(model_registry field "${1:-$MODEL_PRESET}" recommended_storage 2>/dev/null || true)"
-  echo "${out:-auto}"
-}
-
 apply_recommended_hardware_for_preset() {
   local preset="${1:-$MODEL_PRESET}"
-  GPU_TYPE="$(model_recommended_gpu "$preset")"
-  HIGH_MEM="$(model_recommended_high_mem "$preset")"
-  MAYA_CONTEXT="$(model_recommended_context "$preset")"
-  STORAGE_MODE="$(model_recommended_storage "$preset")"
+  local hw_row=""
+  hw_row="$(model_registry fields "$preset" recommended_gpu high_mem_flag recommended_context recommended_storage 2>/dev/null || true)"
+  if [[ -n "$hw_row" ]]; then
+    local rg="" rh="" rc="" rs=""
+    IFS="$FIELD_SEP" read -r rg rh rc rs <<< "$hw_row"
+    GPU_TYPE="${rg:-G4}"
+    HIGH_MEM="${rh:-1}"
+    MAYA_CONTEXT="${rc:-65536}"
+    STORAGE_MODE="${rs:-auto}"
+  else
+    GPU_TYPE="$(model_recommended_gpu "$preset")"
+    HIGH_MEM="$(model_recommended_high_mem "$preset")"
+    MAYA_CONTEXT="$(model_recommended_context "$preset")"
+    STORAGE_MODE="$(model_recommended_storage "$preset")"
+  fi
 }
 
 strata_fallback_desc() {
@@ -593,19 +631,15 @@ is_bg_running() {
   [[ -n "$EXEC_PID" ]] && kill -0 "$EXEC_PID" 2>/dev/null
 }
 
-read_telemetry_field() {
-  local field="$1"
-  if [[ ! -f "$REMOTE_LOG" ]]; then
-    echo ""
-    return
-  fi
+read_telemetry_fields() {
+  [[ ! -f "$REMOTE_LOG" ]] && return 0
   local host_py=""
   host_py="$(resolve_host_python 2>/dev/null || command -v python3 2>/dev/null || true)"
   [[ -z "$host_py" ]] && return 0
-  "$host_py" - "$REMOTE_LOG" "$field" <<'PY' 2>/dev/null || true
-import json, sys, pathlib
+  "$host_py" - "$REMOTE_LOG" "$@" <<'PY' 2>/dev/null || true
+import json, pathlib, sys
 log_path = pathlib.Path(sys.argv[1])
-field = sys.argv[2]
+fields = sys.argv[2:]
 latest = {}
 for line in reversed(log_path.read_text(errors="replace").splitlines()):
     if line.startswith("[TELEMETRY] "):
@@ -614,17 +648,22 @@ for line in reversed(log_path.read_text(errors="replace").splitlines()):
             break
         except Exception:
             pass
-val = latest.get(field, "")
-print("" if val is None else val)
+vals = [
+    ("" if latest.get(f) is None else str(latest.get(f, ""))).replace("\x1f", " ").replace("\n", " ")
+    for f in fields
+]
+print("\x1f".join(vals))
 PY
+}
+
+read_telemetry_field() {
+  read_telemetry_fields "$1"
 }
 
 resolve_current_endpoint() {
   if [[ "$TUNNEL_MODE" == "ssh" ]]; then
     local host_for_client="$LOCAL_BIND"
-    if [[ "$host_for_client" == "0.0.0.0" ]]; then
-      host_for_client="127.0.0.1"
-    fi
+    [[ "$host_for_client" == "0.0.0.0" ]] && host_for_client="127.0.0.1"
     echo "http://${host_for_client}:${MAYA_PORT}"
     return
   fi

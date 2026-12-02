@@ -46,60 +46,7 @@ _update_run_with_timeout() {
   if [[ ! "$timeout_sec" =~ ^[0-9]+$ || "$timeout_sec" -lt 1 ]]; then
     timeout_sec=20
   fi
-
-  local host_py=""
-  host_py="$(resolve_host_python 2>/dev/null || command -v python3 2>/dev/null || true)"
-  if [[ -n "$host_py" ]]; then
-    "$host_py" - "$timeout_sec" "$@" <<'PY'
-import os
-import signal
-import subprocess
-import sys
-
-timeout_s = float(sys.argv[1])
-cmd = sys.argv[2:]
-env = os.environ.copy()
-env["GIT_TERMINAL_PROMPT"] = "0"
-
-try:
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=env,
-        start_new_session=True,
-    )
-    out, err = proc.communicate(timeout=timeout_s)
-    if out:
-        sys.stdout.buffer.write(out)
-        sys.stdout.buffer.flush()
-    if err:
-        sys.stderr.buffer.write(err)
-        sys.stderr.buffer.flush()
-    sys.exit(proc.returncode)
-except subprocess.TimeoutExpired:
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except Exception:
-        pass
-    try:
-        proc.wait(timeout=1.0)
-    except Exception:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except Exception:
-            pass
-    sys.stderr.write(f"操作超时 ({int(timeout_s)}s，请检查网络或代理设置)\n")
-    sys.exit(124)
-except Exception as exc:
-    sys.stderr.write(f"{exc}\n")
-    sys.exit(1)
-PY
-    return $?
-  fi
-
-  GIT_TERMINAL_PROMPT=0 "$@"
+  run_with_timeout_py "$timeout_sec" "1" "1" "操作超时 (${timeout_sec}s，请检查网络或代理设置)" -- env GIT_TERMINAL_PROMPT=0 "$@"
 }
 
 _update_is_valid_branch_name() {
@@ -328,6 +275,38 @@ _update_peek_github_version() {
   printf '%s\n' "$body" | _update_extract_version_from_text
 }
 
+_update_ls_remote_sha() {
+  local use_git_c="$1"
+  local target="$2"
+  local branch="$3"
+  local timeout_s="$4"
+
+  local cmd=(git)
+  [[ "$use_git_c" == "1" ]] && cmd+=(-C "$COLABD_ROOT")
+  cmd+=(ls-remote "$target" "refs/heads/${branch}")
+
+  local ls_out="" ls_rc=0
+  ls_out="$(_update_run_with_timeout "$timeout_s" "${cmd[@]}" 2>&1)" || ls_rc=$?
+  if [[ "$ls_rc" -ne 0 ]]; then
+    UPDATE_STATE="error"
+    UPDATE_DETAIL="$(_update_first_error_line "$ls_out")"
+    [[ -z "$UPDATE_DETAIL" ]] && UPDATE_DETAIL="无法连接远端仓库 (${target})"
+    return 1
+  fi
+
+  local remote_sha=""
+  remote_sha="$(printf '%s\n' "$ls_out" | awk 'NR==1 {print $1}')"
+  if [[ -z "$remote_sha" ]]; then
+    UPDATE_STATE="error"
+    UPDATE_DETAIL="远端仓库不存在分支 '${branch}'"
+    return 1
+  fi
+
+  UPDATE_REMOTE_COMMIT="$remote_sha"
+  UPDATE_REMOTE_SHORT="${remote_sha:0:7}"
+  return 0
+}
+
 check_colabd_update() {
   local branch_override="${1:-}"
   local repo_override="${2:-}"
@@ -360,27 +339,9 @@ check_colabd_update() {
 
   if [[ "$UPDATE_INSTALL_MODE" == "git" ]]; then
     local fetch_target="${UPDATE_REMOTE_NAME:-$UPDATE_REPO_URL}"
-    local ls_out="" ls_rc=0
-    ls_out="$(_update_run_with_timeout "$timeout_s" git -C "$COLABD_ROOT" ls-remote "$fetch_target" "refs/heads/${UPDATE_BRANCH}" 2>&1)" || ls_rc=$?
-    if [[ "$ls_rc" -ne 0 ]]; then
-      UPDATE_STATE="error"
-      UPDATE_DETAIL="$(_update_first_error_line "$ls_out")"
-      [[ -z "$UPDATE_DETAIL" ]] && UPDATE_DETAIL="无法连接远端仓库 (${fetch_target})"
-      return 1
-    fi
+    _update_ls_remote_sha "1" "$fetch_target" "$UPDATE_BRANCH" "$timeout_s" || return 1
 
-    local remote_sha=""
-    remote_sha="$(printf '%s\n' "$ls_out" | awk 'NR==1 {print $1}')"
-    if [[ -z "$remote_sha" ]]; then
-      UPDATE_STATE="error"
-      UPDATE_DETAIL="远端仓库不存在分支 '${UPDATE_BRANCH}'"
-      return 1
-    fi
-
-    UPDATE_REMOTE_COMMIT="$remote_sha"
-    UPDATE_REMOTE_SHORT="${remote_sha:0:7}"
-
-    if [[ -n "$UPDATE_LOCAL_COMMIT" && "$remote_sha" == "$UPDATE_LOCAL_COMMIT" && "$UPDATE_DETACHED" == "0" ]]; then
+    if [[ -n "$UPDATE_LOCAL_COMMIT" && "$UPDATE_REMOTE_COMMIT" == "$UPDATE_LOCAL_COMMIT" && "$UPDATE_DETACHED" == "0" ]]; then
       UPDATE_REMOTE_VERSION="$UPDATE_LOCAL_VERSION"
       UPDATE_STATE="up_to_date"
       UPDATE_DETAIL="已是最新 (${UPDATE_BRANCH} @ ${UPDATE_LOCAL_SHORT})"
@@ -444,23 +405,7 @@ check_colabd_update() {
 
   # Non-git copy installation check
   if command -v git >/dev/null 2>&1; then
-    local ls_out="" ls_rc=0
-    ls_out="$(_update_run_with_timeout "$timeout_s" git ls-remote "$UPDATE_REPO_URL" "refs/heads/${UPDATE_BRANCH}" 2>&1)" || ls_rc=$?
-    if [[ "$ls_rc" -ne 0 ]]; then
-      UPDATE_STATE="error"
-      UPDATE_DETAIL="$(_update_first_error_line "$ls_out")"
-      [[ -z "$UPDATE_DETAIL" ]] && UPDATE_DETAIL="无法连接远端仓库 (${UPDATE_REPO_URL})"
-      return 1
-    fi
-    local remote_sha=""
-    remote_sha="$(printf '%s\n' "$ls_out" | awk 'NR==1 {print $1}')"
-    if [[ -z "$remote_sha" ]]; then
-      UPDATE_STATE="error"
-      UPDATE_DETAIL="远端仓库不存在分支 '${UPDATE_BRANCH}'"
-      return 1
-    fi
-    UPDATE_REMOTE_COMMIT="$remote_sha"
-    UPDATE_REMOTE_SHORT="${remote_sha:0:7}"
+    _update_ls_remote_sha "0" "$UPDATE_REPO_URL" "$UPDATE_BRANCH" "$timeout_s" || return 1
     UPDATE_REMOTE_VERSION="$(_update_peek_github_version "$UPDATE_REPO_URL" "$UPDATE_BRANCH" 2>/dev/null || true)"
   elif command -v curl >/dev/null 2>&1; then
     local slug=""
@@ -590,6 +535,13 @@ PY
     fi
   fi
   return 0
+}
+
+_update_finalize_tree_perms() {
+  local root_dir="$1"
+  chmod +x "${root_dir}/bin/colabd" "${root_dir}/scripts/install.sh" "${root_dir}/scripts/uninstall.sh" 2>/dev/null || true
+  find "${root_dir}/lib" -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
+  find "${root_dir}/lib" -type f -name '*.pyc' -exec rm -f {} + 2>/dev/null || true
 }
 
 _update_stage_copy_download() {
@@ -744,9 +696,7 @@ perform_colabd_update() {
       return 1
     fi
 
-    chmod +x "${COLABD_ROOT}/bin/colabd" "${COLABD_ROOT}/scripts/install.sh" "${COLABD_ROOT}/scripts/uninstall.sh" 2>/dev/null || true
-    find "${COLABD_ROOT}/lib" -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
-    find "${COLABD_ROOT}/lib" -type f -name '*.pyc' -exec rm -f {} + 2>/dev/null || true
+    _update_finalize_tree_perms "$COLABD_ROOT"
   else
     local fetch_dir="${STATE_DIR}/update_fetch.$$"
     echo "${C_CYAN}[下载中] 正在拉取 ${UPDATE_REPO_URL} (${UPDATE_BRANCH}) 最新版本...${C_RESET}"
@@ -776,9 +726,7 @@ perform_colabd_update() {
       echo "${C_RED}[失败] 准备更新临时目录失败。${C_RESET}" >&2
       return 1
     fi
-    find "${tmp_new}/lib" -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
-    find "${tmp_new}/lib" -type f -name '*.pyc' -exec rm -f {} + 2>/dev/null || true
-    chmod +x "${tmp_new}/bin/colabd" "${tmp_new}/scripts/install.sh" "${tmp_new}/scripts/uninstall.sh" 2>/dev/null || true
+    _update_finalize_tree_perms "$tmp_new"
 
     echo "${C_CYAN}[替换中] 正在原子更新 ${COLABD_ROOT} (自动保留配置与隔离运行环境)...${C_RESET}"
     local swap_ok=1

@@ -9,8 +9,8 @@ help:
 	@echo "  make uninstall  Remove colabd installation"
 
 lint:
-	bash -n bin/colabd lib/*.sh scripts/*.sh tests/*.sh
-	python3 -m py_compile lib/*.py
+	@for f in bin/colabd lib/*.sh scripts/*.sh tests/*.sh; do bash -n "$$f" || exit 1; done
+	python3 -m py_compile lib/*.py tests/*.py
 	@if command -v shellcheck >/dev/null 2>&1; then \
 		shellcheck -x bin/colabd scripts/*.sh tests/*.sh; \
 	else \

@@ -91,6 +91,47 @@ Lifecycle safety:
 EOF
 }
 
+_handle_auth_remove_or_logout() {
+  local is_logout="$1"
+  shift
+  local cmd_name="colabd auth remove"
+  local keep_err="[ERROR] Removing an account with --keep is forbidden to prevent orphaned GPUs. Use 'colabd switch' instead."
+  if [[ "$is_logout" == "1" ]]; then
+    cmd_name="colabd auth logout"
+    keep_err="[ERROR] Logging out with --keep is forbidden to prevent orphaned GPUs. Release first or use 'colabd switch'."
+  fi
+
+  local target="" mode="prompt" revoke_remote="0" force_unverified="0"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --release|-y|--yes) mode="release" ;;
+      --revoke)           revoke_remote="1" ;;
+      --force)            force_unverified="1" ;;
+      --keep)
+        echo "$keep_err" >&2
+        return 1
+        ;;
+      -*)
+        echo "[ERROR] Unknown option for '${cmd_name}': $1" >&2
+        return 1
+        ;;
+      *)
+        if [[ "$is_logout" == "0" ]]; then
+          target="$1"
+        fi
+        ;;
+    esac
+    shift
+  done
+
+  refresh_colab_auth_status "" 0 || true
+  if [[ "$is_logout" == "1" ]]; then
+    do_logout_current_account "$mode" "0" "$revoke_remote" "$force_unverified"
+  else
+    do_remove_account "$target" "$mode" "0" "$revoke_remote" "$force_unverified"
+  fi
+}
+
 handle_auth_cli() {
   local action="${1:-}"
   if [[ -z "$action" ]]; then
@@ -214,55 +255,11 @@ handle_auth_cli() {
       return $?
       ;;
     remove|rm|delete)
-      local target=""
-      local mode="prompt"
-      local revoke_remote="0"
-      local force_unverified="0"
-      while [[ $# -gt 0 ]]; do
-        case "$1" in
-          --release|-y|--yes) mode="release" ;;
-          --revoke)           revoke_remote="1" ;;
-          --force)            force_unverified="1" ;;
-          --keep)
-            echo "[ERROR] Removing an account with --keep is forbidden to prevent orphaned GPUs. Use 'colabd switch' instead." >&2
-            return 1
-            ;;
-          -*)
-            echo "[ERROR] Unknown option for 'colabd auth remove': $1" >&2
-            return 1
-            ;;
-          *)
-            target="$1"
-            ;;
-        esac
-        shift
-      done
-      refresh_colab_auth_status "" 0 || true
-      do_remove_account "$target" "$mode" "0" "$revoke_remote" "$force_unverified"
+      _handle_auth_remove_or_logout "0" "$@"
       return $?
       ;;
     logout)
-      local mode="prompt"
-      local revoke_remote="0"
-      local force_unverified="0"
-      while [[ $# -gt 0 ]]; do
-        case "$1" in
-          --release|-y|--yes) mode="release" ;;
-          --revoke)           revoke_remote="1" ;;
-          --force)            force_unverified="1" ;;
-          --keep)
-            echo "[ERROR] Logging out with --keep is forbidden to prevent orphaned GPUs. Release first or use 'colabd switch'." >&2
-            return 1
-            ;;
-          -*)
-            echo "[ERROR] Unknown option for 'colabd auth logout': $1" >&2
-            return 1
-            ;;
-        esac
-        shift
-      done
-      refresh_colab_auth_status "" 0 || true
-      do_logout_current_account "$mode" "0" "$revoke_remote" "$force_unverified"
+      _handle_auth_remove_or_logout "1" "$@"
       return $?
       ;;
     *)
@@ -537,21 +534,20 @@ handle_up_args() {
         HIGH_MEM="0"
         changed=1
         ;;
-      --kv)
-        if [[ $# -lt 2 ]]; then
-          echo "[ERROR] Missing KV cache precision after $1 (e.g. auto|int8|k8v4|q4_0|fp8|fp16|<custom>)" >&2
-          return 1
+      --kv|--kv=*)
+        local kv_val=""
+        if [[ "$1" == "--kv" ]]; then
+          if [[ $# -lt 2 ]]; then
+            echo "[ERROR] Missing KV cache precision after $1 (e.g. auto|int8|k8v4|q4_0|fp8|fp16|<custom>)" >&2
+            return 1
+          fi
+          kv_val="$2"
+          shift
+        else
+          kv_val="${1#--kv=}"
         fi
-        if ! set_kv_format_validated "$2"; then
-          echo "[ERROR] Invalid KV cache precision '$2' (expected auto or alphanumeric/._+- tag)" >&2
-          return 1
-        fi
-        changed=1
-        shift
-        ;;
-      --kv=*)
-        if ! set_kv_format_validated "${1#--kv=}"; then
-          echo "[ERROR] Invalid KV cache precision '${1#--kv=}' (expected auto or alphanumeric/._+- tag)" >&2
+        if ! set_kv_format_validated "$kv_val"; then
+          echo "[ERROR] Invalid KV cache precision '${kv_val}' (expected auto or alphanumeric/._+- tag)" >&2
           return 1
         fi
         changed=1

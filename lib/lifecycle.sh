@@ -47,100 +47,42 @@ sys.exit(1)
 PY
 }
 
-_collect_local_sessions_only() {
+clear_managed_session_state() {
+  MANAGED_SESSION=0
+  ACTIVE_SESSION_NAME=""
+  ACTIVE_SESSION_ACCOUNT=""
+  ACTIVE_SESSION_AUTH_MODE=""
+  ACTIVE_SESSION_HAS_OWNER=0
+}
+
+_managed_session_name_for() {
   local acct="$1"
   local mode="$2"
-  local out_tracked="$3"
-
-  : > "$out_tracked"
-  local sess_cfg=""
-  sess_cfg="$(colab_session_config_path "$acct")"
-  local local_rows=""
-  local_rows="$(account_store sessions-list "$sess_cfg" 2>/dev/null || true)"
-
-  local managed_name=""
   if [[ "$MANAGED_SESSION" -eq 1 && "$ACTIVE_SESSION_HAS_OWNER" -eq 1 && "$ACTIVE_SESSION_ACCOUNT" == "$acct" && "$ACTIVE_SESSION_AUTH_MODE" == "$mode" ]]; then
-    managed_name="${ACTIVE_SESSION_NAME:-$SESSION_NAME}"
+    echo "${ACTIVE_SESSION_NAME:-$SESSION_NAME}"
   fi
+}
+
+_print_session_tab_file() {
+  local tab_file="$1"
+  local prefix="${2:-  • }"
+  local desc=""
+  while IFS=$'\t' read -r _ desc; do
+    [[ -z "$desc" ]] && continue
+    echo "${prefix}${desc}"
+  done < "$tab_file"
+}
+
+_write_parsed_sessions() {
+  local local_rows="$1"
+  local live_out="$2"
+  local managed_name="$3"
+  local out_tracked="$4"
+  local out_orphans="${5:-}"
 
   local host_py=""
   host_py="$(resolve_host_python 2>/dev/null || command -v python3 2>/dev/null || true)"
   [[ -z "$host_py" ]] && return 1
-
-  "$host_py" - "$local_rows" "$managed_name" "$out_tracked" <<'PY'
-import pathlib, sys
-local_rows, managed_name, out_tracked = sys.argv[1:4]
-tracked = {}
-for line in local_rows.splitlines():
-    if not line.strip():
-        continue
-    parts = line.split("\t")
-    name = parts[0].strip()
-    accel = parts[1].strip() if len(parts) > 1 else "NONE"
-    shape = parts[2].strip() if len(parts) > 2 else "STANDARD"
-    ep = parts[3].strip() if len(parts) > 3 else ""
-    if name:
-        tracked[name] = f"[{name}] {ep} | Hardware: {accel} | Shape: {shape} (本地会话记录)"
-if managed_name and managed_name not in tracked:
-    tracked[managed_name] = f"[{managed_name}] (当前 colabd 托管会话)"
-pathlib.Path(out_tracked).write_text(
-    "".join(f"{k}\t{v}\n" for k, v in sorted(tracked.items())),
-    encoding="utf-8",
-)
-PY
-}
-
-_collect_sessions_for_account_cb() {
-  local acct="$1"
-  local mode="$2"
-  local out_tracked="$3"
-  local out_orphans="$4"
-  local out_probe_err="${5:-}"
-
-  : > "$out_tracked"
-  : > "$out_orphans"
-  [[ -n "$out_probe_err" ]] && : > "$out_probe_err"
-
-  local sess_cfg=""
-  sess_cfg="$(colab_session_config_path "$acct")"
-
-  local local_rows=""
-  local_rows="$(account_store sessions-list "$sess_cfg" 2>/dev/null || true)"
-
-  local live_out=""
-  local probe_err=""
-  if resolve_colab_bin >/dev/null 2>&1; then
-    if ! live_out="$(probe_colab_command "$mode" "$acct" "$COLABD_AUTH_PROBE_TIMEOUT" sessions 2>&1)"; then
-      probe_err="${live_out:-远端 colab sessions 探测失败}"
-      live_out=""
-    elif _sessions_output_indicates_auth_error "$live_out"; then
-      probe_err="$live_out"
-      live_out=""
-    elif [[ "$mode" == "adc" ]]; then
-      # Real `colab --auth adc sessions` swallows SystemExit on empty sessions; verify ADC via whoami too!
-      if ! probe_colab_command "$mode" "$acct" "$COLABD_AUTH_PROBE_TIMEOUT" whoami >/dev/null 2>&1; then
-        probe_err="ADC 凭证无效或已过期 (colab whoami 校验失败)"
-        live_out=""
-      fi
-    fi
-  else
-    probe_err="未找到 colab CLI"
-  fi
-
-  if [[ -n "$out_probe_err" && -n "$probe_err" ]]; then
-    printf '%s\n' "$probe_err" > "$out_probe_err"
-  fi
-
-  local managed_name=""
-  if [[ "$MANAGED_SESSION" -eq 1 && "$ACTIVE_SESSION_HAS_OWNER" -eq 1 && "$ACTIVE_SESSION_ACCOUNT" == "$acct" && "$ACTIVE_SESSION_AUTH_MODE" == "$mode" ]]; then
-    managed_name="${ACTIVE_SESSION_NAME:-$SESSION_NAME}"
-  fi
-
-  local host_py=""
-  host_py="$(resolve_host_python 2>/dev/null || command -v python3 2>/dev/null || true)"
-  if [[ -z "$host_py" ]]; then
-    return 1
-  fi
 
   "$host_py" - "$local_rows" "$live_out" "$managed_name" "$out_tracked" "$out_orphans" <<'PY'
 import pathlib, re, sys
@@ -177,11 +119,68 @@ pathlib.Path(out_tracked).write_text(
     "".join(f"{k}\t{v}\n" for k, v in sorted(tracked.items())),
     encoding="utf-8",
 )
-pathlib.Path(out_orphans).write_text(
-    "".join(f"{k}\t{v}\n" for k, v in sorted(orphans.items())),
-    encoding="utf-8",
-)
+if out_orphans:
+    pathlib.Path(out_orphans).write_text(
+        "".join(f"{k}\t{v}\n" for k, v in sorted(orphans.items())),
+        encoding="utf-8",
+    )
 PY
+}
+
+_collect_local_sessions_only() {
+  local acct="$1"
+  local mode="$2"
+  local out_tracked="$3"
+
+  : > "$out_tracked"
+  local sess_cfg="" local_rows="" managed_name=""
+  sess_cfg="$(colab_session_config_path "$acct")"
+  local_rows="$(account_store sessions-list "$sess_cfg" 2>/dev/null || true)"
+  managed_name="$(_managed_session_name_for "$acct" "$mode")"
+  _write_parsed_sessions "$local_rows" "" "$managed_name" "$out_tracked" ""
+}
+
+_collect_sessions_for_account_cb() {
+  local acct="$1"
+  local mode="$2"
+  local out_tracked="$3"
+  local out_orphans="$4"
+  local out_probe_err="${5:-}"
+
+  : > "$out_tracked"
+  : > "$out_orphans"
+  [[ -n "$out_probe_err" ]] && : > "$out_probe_err"
+
+  local sess_cfg="" local_rows=""
+  sess_cfg="$(colab_session_config_path "$acct")"
+  local_rows="$(account_store sessions-list "$sess_cfg" 2>/dev/null || true)"
+
+  local live_out="" probe_err=""
+  if resolve_colab_bin >/dev/null 2>&1; then
+    if ! live_out="$(probe_colab_command "$mode" "$acct" "$COLABD_AUTH_PROBE_TIMEOUT" sessions 2>&1)"; then
+      probe_err="${live_out:-远端 colab sessions 探测失败}"
+      live_out=""
+    elif _sessions_output_indicates_auth_error "$live_out"; then
+      probe_err="$live_out"
+      live_out=""
+    elif [[ "$mode" == "adc" ]]; then
+      # Real `colab --auth adc sessions` swallows SystemExit on empty sessions; verify ADC via whoami too!
+      if ! probe_colab_command "$mode" "$acct" "$COLABD_AUTH_PROBE_TIMEOUT" whoami >/dev/null 2>&1; then
+        probe_err="ADC 凭证无效或已过期 (colab whoami 校验失败)"
+        live_out=""
+      fi
+    fi
+  else
+    probe_err="未找到 colab CLI"
+  fi
+
+  if [[ -n "$out_probe_err" && -n "$probe_err" ]]; then
+    printf '%s\n' "$probe_err" > "$out_probe_err"
+  fi
+
+  local managed_name=""
+  managed_name="$(_managed_session_name_for "$acct" "$mode")"
+  _write_parsed_sessions "$local_rows" "$live_out" "$managed_name" "$out_tracked" "$out_orphans"
 }
 
 _stop_single_session_checked() {
@@ -251,11 +250,7 @@ _release_sessions_for_account_cb() {
   if [[ -n "$specific_session" ]]; then
     if _stop_single_session_checked "$mode" "$acct" "$specific_session" "$label"; then
       if [[ "$is_managed_owner" -eq 1 && "${ACTIVE_SESSION_NAME:-$SESSION_NAME}" == "$specific_session" ]]; then
-        MANAGED_SESSION=0
-        ACTIVE_SESSION_NAME=""
-        ACTIVE_SESSION_ACCOUNT=""
-        ACTIVE_SESSION_AUTH_MODE=""
-        ACTIVE_SESSION_HAS_OWNER=0
+        clear_managed_session_state
       fi
     else
       failed=$((failed + 1))
@@ -270,11 +265,7 @@ _release_sessions_for_account_cb() {
     done < "$tmp_tracked"
 
     if [[ "$is_managed_owner" -eq 1 && "$failed" -eq 0 ]]; then
-      MANAGED_SESSION=0
-      ACTIVE_SESSION_NAME=""
-      ACTIVE_SESSION_ACCOUNT=""
-      ACTIVE_SESSION_AUTH_MODE=""
-      ACTIVE_SESSION_HAS_OWNER=0
+      clear_managed_session_state
     fi
   fi
 
@@ -287,20 +278,13 @@ _release_sessions_for_account_cb() {
     while IFS=$'\t' read -r ep _; do
       [[ -z "$ep" ]] && continue
       echo "${C_YELLOW}[强行回收] 正在释放账号 '${label}' 的未纳管远端实例 ${ep} ...${C_RESET}"
-      if [[ -n "$adc_arg" ]]; then
-        if account_store unassign-orphan "$mode" "$ep" --adc-file "$adc_arg"; then
-          echo "${C_GREEN}[已回收] 远端实例 ${ep} 已销毁。${C_RESET}"
-        else
-          echo "${C_RED}[失败] 无法回收未纳管实例 ${ep}。${C_RESET}"
-          failed=$((failed + 1))
-        fi
+      local unassign_args=(unassign-orphan "$mode" "$ep")
+      [[ -n "$adc_arg" ]] && unassign_args+=(--adc-file "$adc_arg")
+      if account_store "${unassign_args[@]}"; then
+        echo "${C_GREEN}[已回收] 远端实例 ${ep} 已销毁。${C_RESET}"
       else
-        if account_store unassign-orphan "$mode" "$ep"; then
-          echo "${C_GREEN}[已回收] 远端实例 ${ep} 已销毁。${C_RESET}"
-        else
-          echo "${C_RED}[失败] 无法回收未纳管实例 ${ep}。${C_RESET}"
-          failed=$((failed + 1))
-        fi
+        echo "${C_RED}[失败] 无法回收未纳管实例 ${ep}。${C_RESET}"
+        failed=$((failed + 1))
       fi
     done < "$tmp_orphans"
   fi
@@ -322,8 +306,16 @@ guard_release_before_account_change() {
 
   if [[ -n "$target_acct_override" ]]; then
     check_acct="$target_acct_override"
-    check_mode="$(account_store meta-get "$ACCOUNTS_DIR" "$check_acct" auth_mode 2>/dev/null || echo "oauth2")"
-    check_note="$(account_store meta-get "$ACCOUNTS_DIR" "$check_acct" note 2>/dev/null || true)"
+    local mrow=""
+    mrow="$(account_store meta-fields "$ACCOUNTS_DIR" "$check_acct" auth_mode note 2>/dev/null || true)"
+    check_mode="oauth2"
+    check_note=""
+    if [[ -n "$mrow" ]]; then
+      local parsed_m="" parsed_n=""
+      IFS="$FIELD_SEP" read -r parsed_m parsed_n <<< "$mrow" || true
+      check_mode="${parsed_m:-oauth2}"
+      check_note="$parsed_n"
+    fi
     if [[ "$check_acct" != "$ACTIVE_ACCOUNT" ]]; then
       checking_current=0
     fi
@@ -359,25 +351,20 @@ guard_release_before_account_change() {
   echo "${C_YELLOW}[防扣费保护] 执行【${reason}】前，检测到账号 '${label}' 存在活跃 Colab 实例：${C_RESET}"
 
   if [[ "$has_tracked" -eq 1 ]]; then
-    local desc=""
-    while IFS=$'\t' read -r _ desc; do
-      [[ -z "$desc" ]] && continue
-      echo "  • ${desc}"
-    done < "$tmp_tracked"
+    _print_session_tab_file "$tmp_tracked" "  • "
   fi
   if [[ "$has_orphans" -eq 1 ]]; then
     echo "  ${C_YELLOW}(以下为服务端未纳管 [?] 实例，可能是网页端 Notebook 或其他终端创建):${C_RESET}"
-    local odesc=""
-    while IFS=$'\t' read -r _ odesc; do
-      [[ -z "$odesc" ]] && continue
-      echo "  • ${odesc}"
-    done < "$tmp_orphans"
+    _print_session_tab_file "$tmp_orphans" "  • "
   fi
 
-  local drive_io_st=""
-  drive_io_st="$(read_telemetry_field drive_io_state)"
+  local dio_row="" drive_io_st="" drive_io_detail=""
+  dio_row="$(read_telemetry_fields drive_io_state drive_io_detail)"
+  if [[ -n "$dio_row" ]]; then
+    IFS="$FIELD_SEP" read -r drive_io_st drive_io_detail <<< "$dio_row" || true
+  fi
   if [[ "$checking_current" -eq 1 && ( "$drive_io_st" == "streaming_api" || "$drive_io_st" == "writing_fuse" || "$drive_io_st" == "flushing" ) ]]; then
-    echo "${C_YELLOW}[注意] 远端正在直写模型文件至 Google Drive ($(read_telemetry_field drive_io_detail))，立即释放将中断当前写入。${C_RESET}"
+    echo "${C_YELLOW}[注意] 远端正在直写模型文件至 Google Drive (${drive_io_detail})，立即释放将中断当前写入。${C_RESET}"
   fi
 
   local decision=""
@@ -422,11 +409,7 @@ guard_release_before_account_change() {
     3|k|K)
       if [[ "$checking_current" -eq 1 ]]; then
         stop_local_daemons
-        MANAGED_SESSION=0
-        ACTIVE_SESSION_NAME=""
-        ACTIVE_SESSION_ACCOUNT=""
-        ACTIVE_SESSION_AUTH_MODE=""
-        ACTIVE_SESSION_HAS_OWNER=0
+        clear_managed_session_state
       fi
       echo "${C_YELLOW}[风险提示] 已跳过远端实例释放，旧账号 '${label}' 的实例可能仍在计费。${C_RESET}"
       if [[ -n "$check_acct" ]]; then
@@ -486,22 +469,14 @@ guard_hard_release_before_delete() {
   echo "${C_BOLD}${C_YELLOW}[移除账号前置检查]${C_RESET} 目标账号: ${C_BOLD}${label}${C_RESET}"
   if [[ "$has_tracked" -eq 1 ]]; then
     echo "  ${C_RED}检测到未释放的纳管活跃实例:${C_RESET}"
-    local desc=""
-    while IFS=$'\t' read -r _ desc; do
-      [[ -z "$desc" ]] && continue
-      echo "    • ${desc}"
-    done < "$tmp_tracked"
+    _print_session_tab_file "$tmp_tracked" "    • "
   else
     echo "  纳管活跃实例 : ${C_GREEN}无${C_RESET}"
   fi
 
   if [[ "$has_orphans" -eq 1 ]]; then
     echo "  ${C_YELLOW}检测到服务端未纳管 [?] 实例 (可能是网页端 Notebook):${C_RESET}"
-    local odesc=""
-    while IFS=$'\t' read -r _ odesc; do
-      [[ -z "$odesc" ]] && continue
-      echo "    • ${odesc}"
-    done < "$tmp_orphans"
+    _print_session_tab_file "$tmp_orphans" "    • "
   fi
 
   # Fail-Closed gate when credentials are missing or remote Colab API probe failed
@@ -649,11 +624,7 @@ stop_colab_instance() {
   fi
 
   if ! resolve_colab_bin >/dev/null 2>&1; then
-    MANAGED_SESSION=0
-    ACTIVE_SESSION_NAME=""
-    ACTIVE_SESSION_ACCOUNT=""
-    ACTIVE_SESSION_AUTH_MODE=""
-    ACTIVE_SESSION_HAS_OWNER=0
+    clear_managed_session_state
     return 0
   fi
 
@@ -683,11 +654,7 @@ stop_colab_instance() {
   fi
 
   if [[ "$rc" -eq 0 ]]; then
-    MANAGED_SESSION=0
-    ACTIVE_SESSION_NAME=""
-    ACTIVE_SESSION_ACCOUNT=""
-    ACTIVE_SESSION_AUTH_MODE=""
-    ACTIVE_SESSION_HAS_OWNER=0
+    clear_managed_session_state
   fi
   return "$rc"
 }
@@ -771,11 +738,7 @@ release_all_accounts_runtimes() {
 
       if [[ -s "$tmp_o" ]]; then
         echo "  ${C_YELLOW}! $(format_account_label "$acc_id" "$mode" "$note") 存在未纳管 [?] 服务端实例:${C_RESET}"
-        local odesc=""
-        while IFS=$'\t' read -r _ odesc; do
-          [[ -z "$odesc" ]] && continue
-          echo "      ${odesc}"
-        done < "$tmp_o"
+        _print_session_tab_file "$tmp_o" "      "
         if [[ "$interactive_orphans" == "1" ]]; then
           read -r -p "    是否强行回收该账号上述 [?] 实例? [y/N]: " oy
           if [[ "${oy:-N}" =~ ^[Yy]$ ]]; then
@@ -1008,19 +971,17 @@ validate_runtime_settings() {
   return 0
 }
 
-action_start_or_restart() {
-  if ! ensure_cli_and_authenticated; then
-    read -r -p "按回车返回主菜单..." _
-    return
+_abort_start_and_cleanup() {
+  local created_fresh_vm="${1:-0}"
+  if [[ "$created_fresh_vm" -eq 1 ]]; then
+    echo "${C_YELLOW}[自动回收] 正在立即释放刚分配的空闲 GPU 实例以防扣费...${C_RESET}"
+    stop_colab_instance || true
   fi
+  read -r -p "按回车返回主菜单..." _
+}
 
-  if ! validate_runtime_settings; then
-    read -r -p "按回车返回主菜单..." _
-    return
-  fi
-
-  local eff_engine=""
-  eff_engine="$(resolve_effective_engine "$MODEL_PRESET")"
+_preflight_start_requirements() {
+  START_SSH_KEY=""
 
   if model_requires_hf_token "$MODEL_PRESET" && [[ -z "$HF_TOKEN" ]]; then
     local gated_url=""
@@ -1035,7 +996,7 @@ action_start_or_restart() {
     if [[ -z "$input_hf" ]]; then
       echo "${C_RED}[取消] 未提供 HF_TOKEN，已取消启动。${C_RESET}"
       sleep 1
-      return
+      return 1
     fi
     HF_TOKEN="$input_hf"
     save_config
@@ -1046,31 +1007,37 @@ action_start_or_restart() {
     echo "${C_YELLOW}[提示] 当前为 Cloudflare 固定域名模式，但尚未设置 CF_TUNNEL_TOKEN。${C_RESET}"
     read -r -s -p "请输入 Cloudflare Tunnel Token (直接回车取消): " input_cf
     echo ""
-    [[ -z "$input_cf" ]] && return
+    [[ -z "$input_cf" ]] && return 1
     CF_TUNNEL_TOKEN="$input_cf"
     save_config
   fi
 
   # Pre-check SSH client & key BEFORE allocating a Colab GPU so missing ssh never leaks a VM!
-  local ssh_key=""
   if [[ "$TUNNEL_MODE" == "ssh" ]]; then
     if ! command -v ssh >/dev/null 2>&1; then
       echo "${C_RED}[错误] 本机缺少 OpenSSH (ssh) 客户端，无法建立本地转发（未分配 GPU）。${C_RESET}"
       read -r -p "按回车返回主菜单..." _
-      return
+      return 1
     fi
     if [[ -f "${HOME}/.ssh/id_ed25519" && -f "${HOME}/.ssh/id_ed25519.pub" ]]; then
-      ssh_key="${HOME}/.ssh/id_ed25519"
+      START_SSH_KEY="${HOME}/.ssh/id_ed25519"
     elif [[ -f "${HOME}/.ssh/id_ecdsa" && -f "${HOME}/.ssh/id_ecdsa.pub" ]]; then
-      ssh_key="${HOME}/.ssh/id_ecdsa"
+      START_SSH_KEY="${HOME}/.ssh/id_ecdsa"
     else
-      ssh_key="${HOME}/.ssh/id_ed25519"
-      echo "${C_CYAN}[SSH] 正在自动生成 Colab 支持的 Ed25519 密钥对 (${ssh_key})...${C_RESET}"
+      START_SSH_KEY="${HOME}/.ssh/id_ed25519"
+      echo "${C_CYAN}[SSH] 正在自动生成 Colab 支持的 Ed25519 密钥对 (${START_SSH_KEY})...${C_RESET}"
       mkdir -p "${HOME}/.ssh"
       chmod 700 "${HOME}/.ssh" 2>/dev/null || true
-      ssh-keygen -t ed25519 -N "" -f "$ssh_key" >/dev/null
+      ssh-keygen -t ed25519 -N "" -f "$START_SSH_KEY" >/dev/null
     fi
   fi
+  return 0
+}
+
+_allocate_or_reuse_vm_session() {
+  local eff_engine="$1"
+  START_CREATED_FRESH_VM=0
+  START_REUSED_VM=0
 
   # If user renamed SESSION_NAME while another managed session is still running, release old session first!
   if [[ "$MANAGED_SESSION" -eq 1 && -n "$ACTIVE_SESSION_NAME" && "$ACTIVE_SESSION_NAME" != "$SESSION_NAME" ]]; then
@@ -1081,9 +1048,6 @@ action_start_or_restart() {
     stop_local_daemons
   fi
 
-  local created_fresh_vm=0
-  local reused_vm=0
-
   ACTIVE_SESSION_NAME="$SESSION_NAME"
   ACTIVE_SESSION_ACCOUNT="$ACTIVE_ACCOUNT"
   ACTIVE_SESSION_AUTH_MODE="$COLAB_AUTH_MODE"
@@ -1091,38 +1055,276 @@ action_start_or_restart() {
   MANAGED_SESSION=1
 
   if colab_session_is_active "$COLAB_AUTH_MODE" "$ACTIVE_ACCOUNT" "$SESSION_NAME"; then
-    reused_vm=1
+    START_REUSED_VM=1
     echo "${C_GREEN}[会话] 复用已活跃的 Colab 实例: ${SESSION_NAME} ($(format_account_label "$ACTIVE_ACCOUNT" "$COLAB_AUTH_MODE" "$AUTH_NOTE"))${C_RESET}"
     echo "${C_CYAN}[内核重置] 正在重启远端 Jupyter 内核以清理旧守护进程 (colab restart-kernel)...${C_RESET}"
     colab_cli restart-kernel -s "$SESSION_NAME" >/dev/null 2>&1 || true
-  else
-    local new_args=(new -s "$SESSION_NAME" --gpu "$GPU_TYPE")
-    [[ "$HIGH_MEM" == "1" ]] && new_args+=(--high-mem)
-    echo "${C_CYAN}[分配] 正在以账号 '$(format_account_label "$ACTIVE_ACCOUNT" "$COLAB_AUTH_MODE" "$AUTH_NOTE")' 申请 Colab GPU 实例 (${GPU_TYPE}$( [[ "$HIGH_MEM" == "1" ]] && echo " High-RAM" || echo " Standard-RAM" )) | 引擎: $(engine_label "$eff_engine")...${C_RESET}"
-    if ! colab_cli "${new_args[@]}"; then
-      local alloc_ok=0
-      if [[ "$GPU_TYPE" == "T4" && "$HIGH_MEM" == "1" ]]; then
-        echo "${C_YELLOW}[Free 降级重试] T4 高内存 (--high-mem) 申请失败（Colab Free 免费号仅支持标准内存 T4），正在自动去掉 --high-mem 重试...${C_RESET}"
-        if colab_cli new -s "$SESSION_NAME" --gpu T4; then
-          HIGH_MEM="0"
-          save_config
-          alloc_ok=1
-          echo "${C_GREEN}[已降级] 已成功申请标准内存 T4 实例，并自动关闭配置中的 HIGH_MEM。${C_RESET}"
-        fi
-      fi
-      if [[ "$alloc_ok" -ne 1 ]]; then
-        echo "${C_RED}[失败] Colab 实例分配失败（可能是当前 GPU 规格库存紧张、Free 账号不支持该显卡/高内存，或权限域不完整）。${C_RESET}"
-        MANAGED_SESSION=0
-        ACTIVE_SESSION_NAME=""
-        ACTIVE_SESSION_ACCOUNT=""
-        ACTIVE_SESSION_AUTH_MODE=""
-        ACTIVE_SESSION_HAS_OWNER=0
-        read -r -p "按回车返回主菜单..." _
-        return
+    return 0
+  fi
+
+  local new_args=(new -s "$SESSION_NAME" --gpu "$GPU_TYPE")
+  [[ "$HIGH_MEM" == "1" ]] && new_args+=(--high-mem)
+  echo "${C_CYAN}[分配] 正在以账号 '$(format_account_label "$ACTIVE_ACCOUNT" "$COLAB_AUTH_MODE" "$AUTH_NOTE")' 申请 Colab GPU 实例 (${GPU_TYPE}$( [[ "$HIGH_MEM" == "1" ]] && echo " High-RAM" || echo " Standard-RAM" )) | 引擎: $(engine_label "$eff_engine")...${C_RESET}"
+  if ! colab_cli "${new_args[@]}"; then
+    local alloc_ok=0
+    if [[ "$GPU_TYPE" == "T4" && "$HIGH_MEM" == "1" ]]; then
+      echo "${C_YELLOW}[Free 降级重试] T4 高内存 (--high-mem) 申请失败（Colab Free 免费号仅支持标准内存 T4），正在自动去掉 --high-mem 重试...${C_RESET}"
+      if colab_cli new -s "$SESSION_NAME" --gpu T4; then
+        HIGH_MEM="0"
+        save_config
+        alloc_ok=1
+        echo "${C_GREEN}[已降级] 已成功申请标准内存 T4 实例，并自动关闭配置中的 HIGH_MEM。${C_RESET}"
       fi
     fi
-    created_fresh_vm=1
+    if [[ "$alloc_ok" -ne 1 ]]; then
+      echo "${C_RED}[失败] Colab 实例分配失败（可能是当前 GPU 规格库存紧张、Free 账号不支持该显卡/高内存，或权限域不完整）。${C_RESET}"
+      clear_managed_session_state
+      read -r -p "按回车返回主菜单..." _
+      return 1
+    fi
   fi
+  START_CREATED_FRESH_VM=1
+  return 0
+}
+
+_resolve_effective_storage_mode() {
+  START_EFFECTIVE_STORAGE="$STORAGE_MODE"
+  [[ "$START_EFFECTIVE_STORAGE" != "auto" ]] && return 0
+
+  local total_needed=""
+  total_needed="$(model_total_gb "$MODEL_PRESET")"
+  echo "${C_CYAN}[预检] 正在探测远端 /content 磁盘剩余容量...${C_RESET}"
+  local free_gb=""
+  free_gb="$(probe_remote_local_free_gb "$SESSION_NAME")"
+
+  if [[ -z "$free_gb" ]]; then
+    echo "${C_YELLOW}[警告] 远端磁盘容量探测超时或未返回数值，默认按 235 GiB 消费级 Colab 盘选择推荐方案。${C_RESET}"
+    if model_has_engram "$MODEL_PRESET"; then
+      START_EFFECTIVE_STORAGE="nvme_engram"
+    else
+      START_EFFECTIVE_STORAGE="local_nvme"
+    fi
+  elif [[ "$free_gb" -ge "$total_needed" ]]; then
+    echo "${C_GREEN}[预检] 本地 /content 剩余约 ${free_gb} GiB (满足完整 ${total_needed} GiB)，选用纯本地高速盘模式 (local_nvme，不挂载云盘)。${C_RESET}"
+    START_EFFECTIVE_STORAGE="local_nvme"
+  elif model_has_engram "$MODEL_PRESET" && [[ "$free_gb" -ge 175 ]]; then
+    echo ""
+    echo "${C_YELLOW}[空间检测] 本地 /content 剩余约 ${free_gb} GiB (小于完整 ${total_needed} GiB，但足以存放外挂查表)。${C_RESET}"
+    echo "请选择本次跨盘扩容运行方案 (缺失文件将直接下载到对应目标盘，无后台回存):"
+    echo "  1) 【反向跨盘扩容 nvme_engram】(推荐: 外挂查表并发直落本地 NVMe，主权重直落 Google Drive 并全载入内存，推理零网盘 I/O)"
+    echo "  2) 【正向跨盘扩容 drive_engram】(主权重并发直落本地 NVMe，外挂查表直落 Google Drive 软链读取)"
+    echo "  3) 【全量云盘扩容 drive_full】  (所有文件直接落盘并读取于 ${DRIVE_CACHE_DIR})"
+    echo "  4) 改跑无需外挂表的本地直跑预设 (自动切至 local_nvme，不挂载云盘)"
+    echo "  0) 取消启动并立即回收实例"
+    read -r -p "请输入选项 [1]: " disk_choice
+    disk_choice="${disk_choice:-1}"
+    case "$disk_choice" in
+      1) START_EFFECTIVE_STORAGE="nvme_engram";  STORAGE_MODE="nvme_engram";  save_config ;;
+      2) START_EFFECTIVE_STORAGE="drive_engram"; STORAGE_MODE="drive_engram"; save_config ;;
+      3) START_EFFECTIVE_STORAGE="drive_full";   STORAGE_MODE="drive_full";   save_config ;;
+      4) MODEL_PRESET="glm-maya-m-derisked"; START_EFFECTIVE_STORAGE="local_nvme"; save_config ;;
+      0) stop_colab_instance || true; return 1 ;;
+      *) START_EFFECTIVE_STORAGE="nvme_engram" ;;
+    esac
+  else
+    echo "${C_YELLOW}[空间预警] 本地 /content 仅剩 ${free_gb} GiB，切换至全量云盘扩容模式 (drive_full)。${C_RESET}"
+    START_EFFECTIVE_STORAGE="drive_full"
+  fi
+  return 0
+}
+
+_prepare_remote_drive_and_mount() {
+  local effective_storage="$1"
+  local ran_gcp_auth="$2"
+  local created_fresh_vm="$3"
+  START_EFFECTIVE_DRIVE_WRITE="$DRIVE_WRITE_MODE"
+
+  case "$effective_storage" in
+    nvme_engram|drive_engram|drive_full) ;;
+    *) return 0 ;;
+  esac
+
+  local effective_drive_mount_mode="${DRIVE_MOUNT_MODE:-auto}"
+  local silent_prov_attempted=0
+  local silent_prov_rc=0
+
+  # 1. Always try silent Drive credential provisioning from local single-login credentials FIRST
+  #    (unless user explicitly chose pure FUSE + official colab drivemount).
+  if [[ "$ran_gcp_auth" -eq 0 && ! ( "$START_EFFECTIVE_DRIVE_WRITE" == "fuse" && "$effective_drive_mount_mode" == "colab" ) ]]; then
+    silent_prov_attempted=1
+    colab_vm_provision_drive_auth "$SESSION_NAME" --quiet || silent_prov_rc=$?
+    if [[ "$silent_prov_rc" -eq 0 ]]; then
+      ran_gcp_auth=1
+      echo "${C_GREEN}[免验证凭证] 已从本地单次登录凭证静默注入远端 Google Drive 权限 (0 交互、不落 history 日志)。${C_RESET}"
+    elif [[ "$silent_prov_rc" -eq 3 ]]; then
+      echo "${C_YELLOW}[免验证提示] 当前本地账号未含完整 Google Drive 权限域 (drive)，将按需使用 Colab 官方云盘授权。${C_RESET}"
+      echo "${C_DIM}  说明: Google 限制默认 Cloud SDK 客户端 (764086051850) 申请完整 drive 权限（直接申请会触发「此应用已被阻止」）。${C_RESET}"
+      echo "${C_DIM}  如需云盘扩容全程免验证: 将自建 Desktop OAuth 客户端 JSON 放至 ~/.colab-cli-oauth-config.json 后执行 'colabd auth refresh'。${C_RESET}"
+    elif [[ "$silent_prov_rc" -eq 5 ]]; then
+      echo "${C_YELLOW}[免验证提示] 本地账号已含完整 drive 权限，但默认 Cloud SDK 客户端 (764086051850) 调用 drive.googleapis.com 需要 GCP Quota Project (HTTP 403)。${C_RESET}"
+      echo "${C_DIM}  一次性配置: 进设置 [12]->[6] 填写已启用 Google Drive API 的免费 GCP 项目 ID (DRIVE_QUOTA_PROJECT)，或将自建 Desktop OAuth 客户端 JSON 放至 ~/.colab-cli-oauth-config.json。${C_RESET}"
+    fi
+  fi
+
+  # 2. If silent provisioning was unavailable, handle interactive Drive API auth / FUSE fallback
+  local interactive_auth_args=(-s "$SESSION_NAME")
+  if [[ "$silent_prov_attempted" -eq 1 && "$silent_prov_rc" -ne 0 && "$silent_prov_rc" -ne 127 ]]; then
+    interactive_auth_args+=(--interactive)
+  fi
+
+  if [[ "$START_EFFECTIVE_DRIVE_WRITE" == "api_stream" && "$ran_gcp_auth" -eq 0 ]]; then
+    echo "${C_CYAN}[Drive API 授权] 当前为强制流式直传模式 (api_stream)，正在校验/完成远端 Drive API 授权回调...${C_RESET}"
+    if colab_cli auth "${interactive_auth_args[@]}"; then
+      ran_gcp_auth=1
+    else
+      echo "${C_YELLOW}[警告] 远端 Drive API 授权未完成。${C_RESET}"
+      read -r -p "本次是否临时改走 FUSE 顺序直写 + 水位背压继续启动? [Y/n] (选 n 取消并回收新实例): " fb_yn
+      if [[ "${fb_yn:-Y}" =~ ^[Nn]$ ]]; then
+        _abort_start_and_cleanup "$created_fresh_vm"
+        return 1
+      fi
+      START_EFFECTIVE_DRIVE_WRITE="fuse"
+    fi
+  elif [[ "$START_EFFECTIVE_DRIVE_WRITE" == "auto" && "$ran_gcp_auth" -eq 0 ]]; then
+    local vm_ready=0
+    # Skip redundant remote kernel check when colab_vm_provision_drive_auth just checked the VM!
+    if [[ "$silent_prov_attempted" -eq 0 || "$silent_prov_rc" -eq 127 ]]; then
+      if colab_vm_drive_auth_ready "$SESSION_NAME"; then
+        vm_ready=1
+      fi
+    fi
+    if [[ "$vm_ready" -eq 1 ]]; then
+      ran_gcp_auth=1
+      echo "${C_GREEN}[Drive API] 远端实例已具备有效 Drive API 凭证，将自动启用 0 本地缓存流式直传。${C_RESET}"
+    else
+      echo ""
+      echo "${C_CYAN}[Drive API 授权] 当前为云盘扩容模式 (auto)，远端尚未完成 Google Drive API 授权。${C_RESET}"
+      read -r -p "是否立即完成一次性浏览器授权以启用【0 本地缓存流式直传】? [Y/n] (选 n 则改走 FUSE 直写 + 水位背压): " auto_auth_yn
+      if [[ ! "${auto_auth_yn:-Y}" =~ ^[Nn]$ ]]; then
+        if colab_cli auth "${interactive_auth_args[@]}"; then
+          ran_gcp_auth=1
+        else
+          echo "${C_YELLOW}[回退] 远端 Drive API 授权未完成，本次自动回退至 FUSE 顺序直写 + 本地水位背压。${C_RESET}"
+          START_EFFECTIVE_DRIVE_WRITE="fuse"
+        fi
+      else
+        echo "${C_DIM}[提示] 已跳过 Drive API 授权，本次将走 FUSE 顺序直写 + 本地根盘水位背压。${C_RESET}"
+        START_EFFECTIVE_DRIVE_WRITE="fuse"
+      fi
+    fi
+  fi
+
+  # 3. Mount Google Drive: reuse existing mount -> silent rclone mount -> optional fallback to colab drivemount
+  if verify_remote_drive_mounted "$SESSION_NAME"; then
+    echo "${C_GREEN}[挂载] 远端 /content/drive/MyDrive 已处于挂载状态，直接复用。${C_RESET}"
+    return 0
+  fi
+
+  local mounted_via_rclone=0
+  if [[ "$effective_drive_mount_mode" == "auto" || "$effective_drive_mount_mode" == "rclone" ]]; then
+    if [[ "$ran_gcp_auth" -eq 1 ]]; then
+      echo "${C_CYAN}[免验证挂载] 正在通过 rclone mount 静默挂载 Google Drive 至远端 /content/drive/MyDrive (0 弹窗验证)...${C_RESET}"
+      if colab_vm_mount_drive_rclone "$SESSION_NAME"; then
+        mounted_via_rclone=1
+      elif [[ "$effective_drive_mount_mode" == "rclone" ]]; then
+        echo "${C_RED}[错误] 强制静默 rclone mount (DRIVE_MOUNT_MODE=rclone) 挂载失败。${C_RESET}"
+        _abort_start_and_cleanup "$created_fresh_vm"
+        return 1
+      else
+        echo "${C_YELLOW}[回退] 静默 rclone mount 未成功，自动回退至官方 colab drivemount...${C_RESET}"
+      fi
+    elif [[ "$effective_drive_mount_mode" == "rclone" ]]; then
+      echo "${C_RED}[错误] 当前设为强制静默 rclone 挂载 (DRIVE_MOUNT_MODE=rclone)，但远端缺少可用的 Google Drive API 凭证。${C_RESET}"
+      if [[ "$silent_prov_rc" -eq 5 ]]; then
+        echo "${C_YELLOW}  原因: 默认 Cloud SDK 客户端 (764086051850) 需在设置 [12]->[6] 配置已启用 Drive API 的 GCP 项目 ID (DRIVE_QUOTA_PROJECT)，或使用自建 Desktop OAuth 客户端 (~/.colab-cli-oauth-config.json)。${C_RESET}"
+      else
+        echo "${C_YELLOW}  说明: 默认 Cloud SDK 客户端受 Google 限制无法直接申请完整 drive 权限；请将自建 Desktop OAuth 客户端 JSON 放至 ~/.colab-cli-oauth-config.json 后执行 'colabd auth refresh'，或在设置 [12] 将挂载方式改为 auto / colab。${C_RESET}"
+      fi
+      _abort_start_and_cleanup "$created_fresh_vm"
+      return 1
+    fi
+  fi
+
+  if [[ "$mounted_via_rclone" -eq 0 ]]; then
+    echo "${C_CYAN}[挂载] 正在挂载 Google Drive 至远端 /content/drive (用于跨盘扩容原地读取与直落写入)...${C_RESET}"
+    colab_cli drivemount -s "$SESSION_NAME" || true
+  fi
+
+  # Real `colab drivemount` returns exit code 0 even when drive.mount() raises in the kernel; always verify!
+  if ! verify_remote_drive_mounted "$SESSION_NAME"; then
+    echo "${C_RED}[错误] 当前扩容拓扑 (${effective_storage}) 依赖 Google Drive，但未检测到有效的 /content/drive/MyDrive 挂载。${C_RESET}"
+    echo "${C_YELLOW}  说明: 如需零弹窗 rclone mount，请将自建 Desktop OAuth 客户端 JSON 放至 ~/.colab-cli-oauth-config.json 后执行一次 'colabd auth refresh'；若使用官方 colab drivemount，请确认已完成 dfs_ephemeral 浏览器授权弹窗。${C_RESET}"
+    _abort_start_and_cleanup "$created_fresh_vm"
+    return 1
+  fi
+  return 0
+}
+
+_start_ssh_forward_tunnel() {
+  local ssh_key="$1"
+  local remote_port="$2"
+  local colab_bin=""
+  colab_bin="$(resolve_colab_bin)"
+
+  local q_colab="" q_sess="" q_mode="" sess_cfg="" proxy_cmd=""
+  printf -v q_colab '%q' "$colab_bin"
+  printf -v q_sess '%q' "$SESSION_NAME"
+  printf -v q_mode '%q' "$COLAB_AUTH_MODE"
+  sess_cfg="$(resolve_session_config_arg "$ACTIVE_ACCOUNT" "0")"
+  if [[ -n "$sess_cfg" ]]; then
+    local q_cfg=""
+    printf -v q_cfg '%q' "$sess_cfg"
+    proxy_cmd="${q_colab} --config ${q_cfg} --auth ${q_mode} ssh --proxy-mode -s ${q_sess}"
+  else
+    proxy_cmd="${q_colab} --auth ${q_mode} ssh --proxy-mode -s ${q_sess}"
+  fi
+
+  local ssh_adc_file=""
+  if [[ "$COLAB_AUTH_MODE" == "adc" && -n "$ACTIVE_ACCOUNT" ]]; then
+    ssh_adc_file="$(colab_adc_credentials_path "$ACTIVE_ACCOUNT" 2>/dev/null || true)"
+  fi
+
+  local ssh_args=(
+    -i "$ssh_key"
+    -o IdentitiesOnly=yes
+    -o "ProxyCommand=${proxy_cmd}"
+    -o StrictHostKeyChecking=no
+    -o UserKnownHostsFile=/dev/null
+    -o ServerAliveInterval=30
+    -N -L "${LOCAL_BIND}:${MAYA_PORT}:127.0.0.1:${remote_port}"
+    root@colab
+  )
+  : > "$SSH_LOG"
+  if [[ -n "$ssh_adc_file" ]]; then
+    GOOGLE_APPLICATION_CREDENTIALS="$ssh_adc_file" ssh "${ssh_args[@]}" >"$SSH_LOG" 2>&1 &
+  else
+    ssh "${ssh_args[@]}" >"$SSH_LOG" 2>&1 &
+  fi
+  SSH_PID=$!
+}
+
+action_start_or_restart() {
+  if ! ensure_cli_and_authenticated; then
+    read -r -p "按回车返回主菜单..." _
+    return
+  fi
+
+  if ! validate_runtime_settings; then
+    read -r -p "按回车返回主菜单..." _
+    return
+  fi
+
+  local eff_engine=""
+  eff_engine="$(resolve_effective_engine "$MODEL_PRESET")"
+
+  START_SSH_KEY=""
+  START_CREATED_FRESH_VM=0
+  START_REUSED_VM=0
+  START_EFFECTIVE_STORAGE=""
+  START_EFFECTIVE_DRIVE_WRITE=""
+
+  _preflight_start_requirements || return
+  _allocate_or_reuse_vm_session "$eff_engine" || return
 
   local ran_gcp_auth=0
   if [[ "$AUTO_GCP_AUTH" == "1" ]]; then
@@ -1134,184 +1336,8 @@ action_start_or_restart() {
     fi
   fi
 
-  local effective_storage="$STORAGE_MODE"
-  local total_needed
-  total_needed="$(model_total_gb "$MODEL_PRESET")"
-
-  if [[ "$effective_storage" == "auto" ]]; then
-    echo "${C_CYAN}[预检] 正在探测远端 /content 磁盘剩余容量...${C_RESET}"
-    local free_gb=""
-    free_gb="$(probe_remote_local_free_gb "$SESSION_NAME")"
-    if [[ -z "$free_gb" ]]; then
-      echo "${C_YELLOW}[警告] 远端磁盘容量探测超时或未返回数值，默认按 235 GiB 消费级 Colab 盘选择推荐方案。${C_RESET}"
-      if model_has_engram "$MODEL_PRESET"; then
-        effective_storage="nvme_engram"
-      else
-        effective_storage="local_nvme"
-      fi
-    elif [[ "$free_gb" -ge "$total_needed" ]]; then
-      echo "${C_GREEN}[预检] 本地 /content 剩余约 ${free_gb} GiB (满足完整 ${total_needed} GiB)，选用纯本地高速盘模式 (local_nvme，不挂载云盘)。${C_RESET}"
-      effective_storage="local_nvme"
-    elif model_has_engram "$MODEL_PRESET" && [[ "$free_gb" -ge 175 ]]; then
-      echo ""
-      echo "${C_YELLOW}[空间检测] 本地 /content 剩余约 ${free_gb} GiB (小于完整 ${total_needed} GiB，但足以存放外挂查表)。${C_RESET}"
-      echo "请选择本次跨盘扩容运行方案 (缺失文件将直接下载到对应目标盘，无后台回存):"
-      echo "  1) 【反向跨盘扩容 nvme_engram】(推荐: 外挂查表并发直落本地 NVMe，主权重直落 Google Drive 并全载入内存，推理零网盘 I/O)"
-      echo "  2) 【正向跨盘扩容 drive_engram】(主权重并发直落本地 NVMe，外挂查表直落 Google Drive 软链读取)"
-      echo "  3) 【全量云盘扩容 drive_full】  (所有文件直接落盘并读取于 ${DRIVE_CACHE_DIR})"
-      echo "  4) 改跑无需外挂表的本地直跑预设 (自动切至 local_nvme，不挂载云盘)"
-      echo "  0) 取消启动并立即回收实例"
-      read -r -p "请输入选项 [1]: " disk_choice
-      disk_choice="${disk_choice:-1}"
-      case "$disk_choice" in
-        1) effective_storage="nvme_engram";  STORAGE_MODE="nvme_engram";  save_config ;;
-        2) effective_storage="drive_engram"; STORAGE_MODE="drive_engram"; save_config ;;
-        3) effective_storage="drive_full";   STORAGE_MODE="drive_full";   save_config ;;
-        4) MODEL_PRESET="glm-maya-m-derisked"; effective_storage="local_nvme"; save_config ;;
-        0) stop_colab_instance || true; return ;;
-        *) effective_storage="nvme_engram" ;;
-      esac
-    else
-      echo "${C_YELLOW}[空间预警] 本地 /content 仅剩 ${free_gb} GiB，切换至全量云盘扩容模式 (drive_full)。${C_RESET}"
-      effective_storage="drive_full"
-    fi
-  fi
-
-  local need_drive=0
-  if [[ "$effective_storage" == "nvme_engram" || "$effective_storage" == "drive_engram" || "$effective_storage" == "drive_full" ]]; then
-    need_drive=1
-  fi
-
-  local effective_drive_write_mode="$DRIVE_WRITE_MODE"
-  local effective_drive_mount_mode="${DRIVE_MOUNT_MODE:-auto}"
-  if [[ "$need_drive" -eq 1 ]]; then
-    local silent_prov_attempted=0
-    local silent_prov_rc=0
-    # 1. Always try silent Drive credential provisioning from local single-login credentials FIRST
-    #    (unless user explicitly chose pure FUSE + official colab drivemount).
-    if [[ "$ran_gcp_auth" -eq 0 && ! ( "$effective_drive_write_mode" == "fuse" && "$effective_drive_mount_mode" == "colab" ) ]]; then
-      silent_prov_attempted=1
-      colab_vm_provision_drive_auth "$SESSION_NAME" --quiet || silent_prov_rc=$?
-      if [[ "$silent_prov_rc" -eq 0 ]]; then
-        ran_gcp_auth=1
-        echo "${C_GREEN}[免验证凭证] 已从本地单次登录凭证静默注入远端 Google Drive 权限 (0 交互、不落 history 日志)。${C_RESET}"
-      elif [[ "$silent_prov_rc" -eq 3 ]]; then
-        echo "${C_YELLOW}[免验证提示] 当前本地账号未含完整 Google Drive 权限域 (drive)，将按需使用 Colab 官方云盘授权。${C_RESET}"
-        echo "${C_DIM}  说明: Google 限制默认 Cloud SDK 客户端 (764086051850) 申请完整 drive 权限（直接申请会触发「此应用已被阻止」）。${C_RESET}"
-        echo "${C_DIM}  如需云盘扩容全程免验证: 将自建 Desktop OAuth 客户端 JSON 放至 ~/.colab-cli-oauth-config.json 后执行 'colabd auth refresh'。${C_RESET}"
-      elif [[ "$silent_prov_rc" -eq 5 ]]; then
-        echo "${C_YELLOW}[免验证提示] 本地账号已含完整 drive 权限，但默认 Cloud SDK 客户端 (764086051850) 调用 drive.googleapis.com 需要 GCP Quota Project (HTTP 403)。${C_RESET}"
-        echo "${C_DIM}  一次性配置: 进设置 [12]->[6] 填写已启用 Google Drive API 的免费 GCP 项目 ID (DRIVE_QUOTA_PROJECT)，或将自建 Desktop OAuth 客户端 JSON 放至 ~/.colab-cli-oauth-config.json。${C_RESET}"
-      fi
-    fi
-
-    # 2. If silent provisioning was unavailable, handle interactive Drive API auth / FUSE fallback
-    local interactive_auth_args=(-s "$SESSION_NAME")
-    if [[ "$silent_prov_attempted" -eq 1 && "$silent_prov_rc" -ne 0 && "$silent_prov_rc" -ne 127 ]]; then
-      interactive_auth_args+=(--interactive)
-    fi
-
-    if [[ "$effective_drive_write_mode" == "api_stream" && "$ran_gcp_auth" -eq 0 ]]; then
-      echo "${C_CYAN}[Drive API 授权] 当前为强制流式直传模式 (api_stream)，正在校验/完成远端 Drive API 授权回调...${C_RESET}"
-      if colab_cli auth "${interactive_auth_args[@]}"; then
-        ran_gcp_auth=1
-      else
-        echo "${C_YELLOW}[警告] 远端 Drive API 授权未完成。${C_RESET}"
-        read -r -p "本次是否临时改走 FUSE 顺序直写 + 水位背压继续启动? [Y/n] (选 n 取消并回收新实例): " fb_yn
-        if [[ "${fb_yn:-Y}" =~ ^[Nn]$ ]]; then
-          if [[ "$created_fresh_vm" -eq 1 ]]; then
-            echo "${C_YELLOW}[自动回收] 正在立即释放刚分配的空闲 GPU 实例以防扣费...${C_RESET}"
-            stop_colab_instance || true
-          fi
-          read -r -p "按回车返回主菜单..." _
-          return
-        fi
-        effective_drive_write_mode="fuse"
-      fi
-    elif [[ "$effective_drive_write_mode" == "auto" && "$ran_gcp_auth" -eq 0 ]]; then
-      local vm_ready=0
-      # Skip redundant remote kernel check when colab_vm_provision_drive_auth just checked the VM!
-      if [[ "$silent_prov_attempted" -eq 0 || "$silent_prov_rc" -eq 127 ]]; then
-        if colab_vm_drive_auth_ready "$SESSION_NAME"; then
-          vm_ready=1
-        fi
-      fi
-      if [[ "$vm_ready" -eq 1 ]]; then
-        ran_gcp_auth=1
-        echo "${C_GREEN}[Drive API] 远端实例已具备有效 Drive API 凭证，将自动启用 0 本地缓存流式直传。${C_RESET}"
-      else
-        echo ""
-        echo "${C_CYAN}[Drive API 授权] 当前为云盘扩容模式 (auto)，远端尚未完成 Google Drive API 授权。${C_RESET}"
-        read -r -p "是否立即完成一次性浏览器授权以启用【0 本地缓存流式直传】? [Y/n] (选 n 则改走 FUSE 直写 + 水位背压): " auto_auth_yn
-        if [[ ! "${auto_auth_yn:-Y}" =~ ^[Nn]$ ]]; then
-          if colab_cli auth "${interactive_auth_args[@]}"; then
-            ran_gcp_auth=1
-          else
-            echo "${C_YELLOW}[回退] 远端 Drive API 授权未完成，本次自动回退至 FUSE 顺序直写 + 本地水位背压。${C_RESET}"
-            effective_drive_write_mode="fuse"
-          fi
-        else
-          echo "${C_DIM}[提示] 已跳过 Drive API 授权，本次将走 FUSE 顺序直写 + 本地根盘水位背压。${C_RESET}"
-          effective_drive_write_mode="fuse"
-        fi
-      fi
-    fi
-
-    # 3. Mount Google Drive: reuse existing mount -> silent rclone mount -> optional fallback to colab drivemount
-    if verify_remote_drive_mounted "$SESSION_NAME"; then
-      echo "${C_GREEN}[挂载] 远端 /content/drive/MyDrive 已处于挂载状态，直接复用。${C_RESET}"
-    else
-      local mounted_via_rclone=0
-      if [[ "$effective_drive_mount_mode" == "auto" || "$effective_drive_mount_mode" == "rclone" ]]; then
-        if [[ "$ran_gcp_auth" -eq 1 ]]; then
-          echo "${C_CYAN}[免验证挂载] 正在通过 rclone mount 静默挂载 Google Drive 至远端 /content/drive/MyDrive (0 弹窗验证)...${C_RESET}"
-          if colab_vm_mount_drive_rclone "$SESSION_NAME"; then
-            mounted_via_rclone=1
-          elif [[ "$effective_drive_mount_mode" == "rclone" ]]; then
-            echo "${C_RED}[错误] 强制静默 rclone mount (DRIVE_MOUNT_MODE=rclone) 挂载失败。${C_RESET}"
-            if [[ "$created_fresh_vm" -eq 1 ]]; then
-              echo "${C_YELLOW}[自动回收] 正在立即释放刚分配的空闲 GPU 实例以防扣费...${C_RESET}"
-              stop_colab_instance || true
-            fi
-            read -r -p "按回车返回主菜单..." _
-            return
-          else
-            echo "${C_YELLOW}[回退] 静默 rclone mount 未成功，自动回退至官方 colab drivemount...${C_RESET}"
-          fi
-        elif [[ "$effective_drive_mount_mode" == "rclone" ]]; then
-          echo "${C_RED}[错误] 当前设为强制静默 rclone 挂载 (DRIVE_MOUNT_MODE=rclone)，但远端缺少可用的 Google Drive API 凭证。${C_RESET}"
-          if [[ "$silent_prov_rc" -eq 5 ]]; then
-            echo "${C_YELLOW}  原因: 默认 Cloud SDK 客户端 (764086051850) 需在设置 [12]->[6] 配置已启用 Drive API 的 GCP 项目 ID (DRIVE_QUOTA_PROJECT)，或使用自建 Desktop OAuth 客户端 (~/.colab-cli-oauth-config.json)。${C_RESET}"
-          else
-            echo "${C_YELLOW}  说明: 默认 Cloud SDK 客户端受 Google 限制无法直接申请完整 drive 权限；请将自建 Desktop OAuth 客户端 JSON 放至 ~/.colab-cli-oauth-config.json 后执行 'colabd auth refresh'，或在设置 [12] 将挂载方式改为 auto / colab。${C_RESET}"
-          fi
-          if [[ "$created_fresh_vm" -eq 1 ]]; then
-            echo "${C_YELLOW}[自动回收] 正在立即释放刚分配的空闲 GPU 实例以防扣费...${C_RESET}"
-            stop_colab_instance || true
-          fi
-          read -r -p "按回车返回主菜单..." _
-          return
-        fi
-      fi
-
-      if [[ "$mounted_via_rclone" -eq 0 ]]; then
-        echo "${C_CYAN}[挂载] 正在挂载 Google Drive 至远端 /content/drive (用于跨盘扩容原地读取与直落写入)...${C_RESET}"
-        colab_cli drivemount -s "$SESSION_NAME" || true
-      fi
-
-      # Real `colab drivemount` returns exit code 0 even when drive.mount() raises in the kernel; always verify!
-      if ! verify_remote_drive_mounted "$SESSION_NAME"; then
-        echo "${C_RED}[错误] 当前扩容拓扑 (${effective_storage}) 依赖 Google Drive，但未检测到有效的 /content/drive/MyDrive 挂载。${C_RESET}"
-        echo "${C_YELLOW}  说明: 如需零弹窗 rclone mount，请将自建 Desktop OAuth 客户端 JSON 放至 ~/.colab-cli-oauth-config.json 后执行一次 'colabd auth refresh'；若使用官方 colab drivemount，请确认已完成 dfs_ephemeral 浏览器授权弹窗。${C_RESET}"
-        if [[ "$created_fresh_vm" -eq 1 ]]; then
-          echo "${C_YELLOW}[自动回收] 正在立即释放刚分配的空闲 GPU 实例以防扣费...${C_RESET}"
-          stop_colab_instance || true
-        fi
-        read -r -p "按回车返回主菜单..." _
-        return
-      fi
-    fi
-  fi
+  _resolve_effective_storage_mode || return
+  _prepare_remote_drive_and_mount "$START_EFFECTIVE_STORAGE" "$ran_gcp_auth" "$START_CREATED_FRESH_VM" || return
 
   local remote_port="$MAYA_PORT"
   local probed_port=""
@@ -1324,65 +1350,17 @@ action_start_or_restart() {
   fi
 
   if [[ "$TUNNEL_MODE" == "ssh" ]]; then
-    local colab_bin=""
-    colab_bin="$(resolve_colab_bin)"
-    local q_colab="" q_sess="" q_mode="" proxy_cmd=""
-    printf -v q_colab '%q' "$colab_bin"
-    printf -v q_sess '%q' "$SESSION_NAME"
-    printf -v q_mode '%q' "$COLAB_AUTH_MODE"
-
-    if [[ -n "$ACTIVE_ACCOUNT" ]]; then
-      local sess_cfg="" q_cfg=""
-      sess_cfg="$(colab_session_config_path "$ACTIVE_ACCOUNT")"
-      printf -v q_cfg '%q' "$sess_cfg"
-      proxy_cmd="${q_colab} --config ${q_cfg} --auth ${q_mode} ssh --proxy-mode -s ${q_sess}"
-    elif [[ "$COLAB_CLI_CONFIG_DIR" != "$HOME/.config/colab-cli" ]]; then
-      local q_cfg=""
-      printf -v q_cfg '%q' "${COLAB_CLI_CONFIG_DIR}/sessions.json"
-      proxy_cmd="${q_colab} --config ${q_cfg} --auth ${q_mode} ssh --proxy-mode -s ${q_sess}"
-    else
-      proxy_cmd="${q_colab} --auth ${q_mode} ssh --proxy-mode -s ${q_sess}"
-    fi
-
-    local ssh_adc_file=""
-    if [[ "$COLAB_AUTH_MODE" == "adc" && -n "$ACTIVE_ACCOUNT" ]]; then
-      ssh_adc_file="$(colab_adc_credentials_path "$ACTIVE_ACCOUNT" 2>/dev/null || true)"
-    fi
-
-    : > "$SSH_LOG"
-    if [[ -n "$ssh_adc_file" ]]; then
-      GOOGLE_APPLICATION_CREDENTIALS="$ssh_adc_file" \
-        ssh \
-          -i "$ssh_key" \
-          -o IdentitiesOnly=yes \
-          -o "ProxyCommand=${proxy_cmd}" \
-          -o StrictHostKeyChecking=no \
-          -o UserKnownHostsFile=/dev/null \
-          -o ServerAliveInterval=30 \
-          -N -L "${LOCAL_BIND}:${MAYA_PORT}:127.0.0.1:${remote_port}" \
-          root@colab >"$SSH_LOG" 2>&1 &
-    else
-      ssh \
-        -i "$ssh_key" \
-        -o IdentitiesOnly=yes \
-        -o "ProxyCommand=${proxy_cmd}" \
-        -o StrictHostKeyChecking=no \
-        -o UserKnownHostsFile=/dev/null \
-        -o ServerAliveInterval=30 \
-        -N -L "${LOCAL_BIND}:${MAYA_PORT}:127.0.0.1:${remote_port}" \
-        root@colab >"$SSH_LOG" 2>&1 &
-    fi
-    SSH_PID=$!
+    _start_ssh_forward_tunnel "$START_SSH_KEY" "$remote_port"
   fi
 
-  build_remote_runner "$effective_storage" "$effective_drive_write_mode" "$remote_port"
+  build_remote_runner "$START_EFFECTIVE_STORAGE" "$START_EFFECTIVE_DRIVE_WRITE" "$remote_port"
   : > "$REMOTE_LOG"
   # Pass --timeout 0 because real `colab exec` defaults to 30s idle timeout!
   colab_cli exec --timeout 0 -s "$SESSION_NAME" -f "$RUNNER_PY" >>"$REMOTE_LOG" 2>&1 &
   EXEC_PID=$!
 
   local reuse_tag=""
-  [[ "$reused_vm" -eq 1 ]] && reuse_tag=" (复用实例并已重置内核)"
+  [[ "$START_REUSED_VM" -eq 1 ]] && reuse_tag=" (复用实例并已重置内核)"
   echo "${C_GREEN}[已启动] 后台守护进程已运行 (PID: ${EXEC_PID})${reuse_tag}，正在执行存储就绪、模型下载与隧道初始化...${C_RESET}"
   local waited=0
   while [[ $waited -lt 15 ]]; do

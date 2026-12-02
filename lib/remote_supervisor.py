@@ -2,20 +2,14 @@
 """
 colabd remote supervisor (executed inside the Google Colab Jupyter kernel via `colab exec`).
 
-Supports multiple inference engines (`strata` and `maya`) and tiered/custom Hugging Face models.
-
-Responsibilities:
-1. Inspect remote GPU VRAM, NVIDIA driver version, system RAM, local NVMe free space, and Drive mount.
-2. Configure direct-to-target storage & symlink topology (`local_nvme`, `nvme_engram`, `drive_engram`, `drive_full`)
-   with zero post-download sync-back or Drive->NVMe copying.
-3. Download local NVMe Hugging Face files via multi-threaded HTTP Range workers (resumable + atomic rename).
-4. Stream Drive-bound expansion weights directly to Google Drive via:
-   - Google Drive REST API v3 Resumable Upload (zero local disk cache, HTTP 200 verified) when a Drive API token
-     is available, or
-   - Sequential FUSE direct-write with local root disk watermark backpressure & pre-exit flush protection.
-5. Start reverse tunnels (Cloudflare Quick/Named Tunnel or SSH local port forward).
-6. Launch the selected inference engine (`strata` or `maya`) with high-speed HF download env flags enabled.
-7. Poll `/health` (verifying `loaded == true` for Strata JSON responses) and stream telemetry on the main thread.
+Supports multiple inference engines (`strata` and `maya`) and tiered/custom Hugging Face models:
+  1. Inspects remote GPU VRAM, NVIDIA driver version, system RAM, local NVMe free space, and Drive mount.
+  2. Configures direct-to-target storage & symlink topology (`local_nvme`, `nvme_engram`, `drive_engram`, `drive_full`).
+  3. Downloads local NVMe HF files via multi-threaded HTTP Range workers (resumable + atomic rename).
+  4. Streams Drive-bound weights directly via Google Drive REST API v3 Resumable Upload (0 local cache)
+     or sequential FUSE direct-write with local root disk watermark backpressure & pre-exit flush protection.
+  5. Starts reverse tunnels (Cloudflare Quick/Named Tunnel or SSH local port forward).
+  6. Launches the selected engine (`strata` or `maya`) and streams telemetry + `/health` readiness on the main thread.
 """
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -34,7 +28,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 # When invoked via session_runner.py, CONFIG is injected above this module.
 if "CONFIG" not in globals():
@@ -120,6 +114,13 @@ DRIVE_QUOTA_PROJECT: str = str(
 DRIVE_FULL_SCOPE = "https://www.googleapis.com/auth/drive"
 _DEFAULT_TOKEN_URI = "https://oauth2.googleapis.com/token"
 _DEFAULT_TOKENINFO_URL = "https://oauth2.googleapis.com/tokeninfo"
+_QUOTA_PROJECT_ERR_MARKERS = (
+    "quota project",
+    "has not been used in project",
+    "accessnotconfigured",
+    "service_disabled",
+    "x-goog-user-project",
+)
 
 MULTIPART_MIN_BYTES = max(1024 * 1024, int(os.environ.get("COLABD_MULTIPART_MIN_BYTES", str(64 * 1024 * 1024))))
 _raw_drive_chunk = int(os.environ.get("COLABD_DRIVE_CHUNK_BYTES", str(16 * 1024 * 1024)))
@@ -171,17 +172,8 @@ if isinstance(MODEL_SPEC.get("cache_subdir"), str) and MODEL_SPEC["cache_subdir"
 SHARD_SUFFIXES = {".gguf", ".strata", ".safetensors", ".bin", ".json", ".txt", ".jinja", ".model"}
 TEMP_SUFFIXES = (".tmp", ".part", ".part.meta.json", ".pulling.tmp", ".syncing.tmp")
 SKIP_SYNC_DIRS = {
-    "slots",
-    "maya-ds4",
-    "maya-mm3",
-    "marks",
-    "packs",
-    "launch",
-    "profiles",
-    "components",
-    "terminal",
-    ".venv",
-    "__pycache__",
+    "slots", "maya-ds4", "maya-mm3", "marks", "packs", "launch",
+    "profiles", "components", "terminal", ".venv", "__pycache__",
 }
 
 procs: List[subprocess.Popen] = []
@@ -194,6 +186,7 @@ _active_strata_bin: Optional[str] = None
 _active_strata_env: Optional[Dict[str, str]] = None
 _wrote_via_fuse = False
 _drive_folder_cache: Dict[Tuple[str, ...], str] = {}
+_drive_token_cache: Dict[str, Any] = {"token": "", "expires_at": 0.0, "quota_project": ""}
 
 TELEMETRY: Dict[str, Any] = {
     "phase": "初始化远端环境",
@@ -213,6 +206,11 @@ TELEMETRY: Dict[str, Any] = {
     "public_url": "",
     "api_healthy": False,
 }
+
+
+# ==============================================================================
+# Core Output, Telemetry, Path, and Process Utilities
+# ==============================================================================
 
 
 def _emit_line(line: str) -> None:
@@ -235,9 +233,53 @@ def emit_telemetry(**updates: Any) -> None:
     _emit_line(f"[TELEMETRY] {payload}\n")
 
 
+def _drain_output_queue() -> None:
+    while not output_queue.empty():
+        try:
+            item = output_queue.get_nowait()
+            if item is not None:
+                sys.stdout.write(item)
+                sys.stdout.flush()
+        except queue.Empty:
+            break
+
+
+def _safe_exists(path: Path) -> bool:
+    """Return True if path exists; return False on PermissionError / OSError (e.g. /root on non-root Linux)."""
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
+def _safe_unlink(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _format_transfer_progress(
+    label: str, done_bytes: int, total_bytes: Optional[int], delta_bytes: int, start_t: float
+) -> str:
+    mb_s = (delta_bytes / (1024 ** 2)) / max(time.time() - start_t, 0.1)
+    if total_bytes and total_bytes > 0:
+        pct = min(100.0, (done_bytes / total_bytes) * 100.0)
+        return f"{label}: {pct:.1f}% ({done_bytes / (1024 ** 3):.2f}/{total_bytes / (1024 ** 3):.2f} GiB, {mb_s:.1f} MB/s)"
+    return f"{label}: {done_bytes / (1024 ** 3):.2f} GiB ({mb_s:.1f} MB/s)"
+
+
+def _resolve_quota_project(fallback: str = "") -> str:
+    return (
+        DRIVE_QUOTA_PROJECT
+        or os.environ.get("COLABD_DRIVE_QUOTA_PROJECT", "").strip()
+        or os.environ.get("GOOGLE_CLOUD_QUOTA_PROJECT", "").strip()
+        or str(fallback or "").strip()
+    )
+
+
 def parse_driver_tuple(version: str) -> Tuple[int, ...]:
-    nums = [int(p) for p in re.findall(r"\d+", str(version or ""))[:3]]
-    return tuple(nums)
+    return tuple(int(p) for p in re.findall(r"\d+", str(version or ""))[:3])
 
 
 def driver_meets_floor(driver_version: str, floor: Tuple[int, ...] = STRATA_PREBUILT_DRIVER_FLOOR) -> bool:
@@ -250,21 +292,13 @@ def driver_meets_floor(driver_version: str, floor: Tuple[int, ...] = STRATA_PREB
 
 def choose_strata_install_mode(driver_version: str, policy: str = "auto") -> str:
     pol = (policy or "auto").strip().lower()
-    if pol == "prebuilt":
-        return "prebuilt"
-    if pol == "source":
-        return "source"
-    if driver_meets_floor(driver_version, STRATA_PREBUILT_DRIVER_FLOOR):
-        return "prebuilt"
-    return "source"
+    if pol in ("prebuilt", "source"):
+        return pol
+    return "prebuilt" if driver_meets_floor(driver_version, STRATA_PREBUILT_DRIVER_FLOOR) else "source"
 
 
 def check_health_response(status_code: int, body_bytes: bytes) -> Tuple[bool, str]:
-    """Evaluate `/health` HTTP response across Project Maya and Strata.
-
-    Strata returns HTTP 200 with `{"status": "ok", "loaded": false, "service": "strata"}`
-    while weights are still loading into VRAM; wait for `loaded == true` before marking ready.
-    """
+    """Evaluate `/health` HTTP response across Project Maya and Strata."""
     if not (200 <= status_code < 300):
         return False, "unreachable"
     raw = (body_bytes or b"").strip()
@@ -272,9 +306,7 @@ def check_health_response(status_code: int, body_bytes: bytes) -> Tuple[bool, st
         try:
             data = json.loads(raw.decode("utf-8", errors="replace"))
             if isinstance(data, dict) and "loaded" in data:
-                if bool(data.get("loaded")):
-                    return True, "ready"
-                return False, "loading"
+                return (True, "ready") if bool(data.get("loaded")) else (False, "loading")
         except Exception:
             pass
     return True, "ready"
@@ -284,18 +316,24 @@ def _measure_drivefs_cache_gb() -> float:
     total = 0
     seen_roots = set()
     for root in (DRIVEFS_CACHE_ROOT, RCLONE_CACHE_ROOT):
-        if not root.exists():
+        if not _safe_exists(root):
             continue
-        real_root = os.path.realpath(str(root))
+        try:
+            real_root = os.path.realpath(str(root))
+        except OSError:
+            continue
         if real_root in seen_roots:
             continue
         seen_roots.add(real_root)
-        for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
-            for fn in filenames:
-                try:
-                    total += (Path(dirpath) / fn).stat().st_size
-                except OSError:
-                    pass
+        try:
+            for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
+                for fn in filenames:
+                    try:
+                        total += (Path(dirpath) / fn).stat().st_size
+                    except OSError:
+                        pass
+        except OSError:
+            continue
     return round(total / (1024 ** 3), 2)
 
 
@@ -315,11 +353,6 @@ def _read_rclone_rc_addr() -> Optional[str]:
 
 
 def _post_rclone_vfs_refresh(rc_addr: str, target_dir: str) -> Tuple[bool, bool]:
-    """Send a single non-recursive `/vfs/refresh` call.
-
-    Returns `(http_ok, result_all_ok)` where `result_all_ok` is True only when
-    rclone's JSON `result` map reports `"OK"` (not `"file does not exist"`).
-    """
     body: Dict[str, Any] = {"dir": target_dir} if target_dir else {}
     req = urllib.request.Request(
         f"http://{rc_addr}/vfs/refresh",
@@ -340,33 +373,23 @@ def _post_rclone_vfs_refresh(rc_addr: str, target_dir: str) -> Tuple[bool, bool]
         return True, True
     res_map = parsed.get("result") if isinstance(parsed, dict) else None
     if isinstance(res_map, dict) and res_map:
-        all_ok = all(str(v).upper() == "OK" for v in res_map.values())
-        return True, all_ok
+        return True, all(str(v).upper() == "OK" for v in res_map.values())
     return True, True
 
 
 def _refresh_rclone_vfs(rel_folder: str) -> bool:
-    """Notify local rclone RC endpoint to invalidate VFS dir cache after Drive API upload.
-
-    Because rclone's `/vfs/refresh` returns HTTP 200 with `"file does not exist"` when a
-    newly created subfolder is not yet in VFS cache, falls back to refreshing each ancestor
-    prefix top-down non-recursively (O(depth), never scanning unrelated Drive folders).
-    """
+    """Invalidate rclone VFS dir cache after Drive API upload, walking prefixes top-down for new dirs."""
     rc_addr = _read_rclone_rc_addr()
     if not rc_addr:
         return False
     cleaned = rel_folder.strip("/")
     try:
         http_ok, all_ok = _post_rclone_vfs_refresh(rc_addr, cleaned)
-        if http_ok and all_ok:
-            return True
-        if not cleaned:
+        if (http_ok and all_ok) or not cleaned:
             return http_ok
-        # Newly created folder hierarchy not yet cached by rclone: walk prefixes top-down.
-        parts = [p for p in cleaned.split("/") if p]
         prefixes = [""]
         cur = ""
-        for part in parts:
+        for part in (p for p in cleaned.split("/") if p):
             cur = f"{cur}/{part}" if cur else part
             prefixes.append(cur)
         last_ok = False
@@ -379,12 +402,11 @@ def _refresh_rclone_vfs(rel_folder: str) -> bool:
 
 
 def _is_on_drive_mount(path: Path) -> bool:
-    if not DRIVE_MOUNT_ROOT.exists():
+    if not _safe_exists(DRIVE_MOUNT_ROOT):
         return False
     try:
         drive_real = os.path.realpath(str(DRIVE_MOUNT_ROOT))
-        # Resolve parent if file itself does not exist yet so symlinks on parent dirs are honored!
-        probe_target = path if path.exists() else path.parent
+        probe_target = path if _safe_exists(path) else path.parent
         target_real = os.path.realpath(str(probe_target))
         return target_real == drive_real or target_real.startswith(drive_real + os.sep)
     except OSError:
@@ -395,8 +417,7 @@ def _drive_rel_parts(dst: Path) -> Optional[List[str]]:
     if not _is_on_drive_mount(dst):
         return None
     drive_real = Path(os.path.realpath(str(DRIVE_MOUNT_ROOT)))
-    parent_real = Path(os.path.realpath(str(dst.parent)))
-    full_real = parent_real / dst.name
+    full_real = Path(os.path.realpath(str(dst.parent))) / dst.name
     try:
         rel = full_real.relative_to(drive_real)
     except ValueError:
@@ -405,39 +426,26 @@ def _drive_rel_parts(dst: Path) -> Optional[List[str]]:
 
 
 def refresh_disk_metrics() -> None:
-    target_local = WORK_DIR if WORK_DIR.exists() else Path("/")
+    target_local = WORK_DIR if _safe_exists(WORK_DIR) else Path("/")
     local_free = shutil.disk_usage(target_local).free / (1024 ** 3)
-    drive_mounted = DRIVE_MOUNT_ROOT.exists()
-    drive_free = (
-        round(shutil.disk_usage(DRIVE_MOUNT_ROOT).free / (1024 ** 3), 1)
-        if drive_mounted
-        else None
-    )
+    drive_mounted = _safe_exists(DRIVE_MOUNT_ROOT)
+    drive_free = round(shutil.disk_usage(DRIVE_MOUNT_ROOT).free / (1024 ** 3), 1) if drive_mounted else None
     dfs_gb = _measure_drivefs_cache_gb() if drive_mounted else 0.0
-    emit_telemetry(
-        local_free_gb=round(local_free, 1),
-        drive_free_gb=drive_free,
-        drivefs_cache_gb=dfs_gb,
-    )
+    emit_telemetry(local_free_gb=round(local_free, 1), drive_free_gb=drive_free, drivefs_cache_gb=dfs_gb)
 
 
 def cleanup_temp_files(root: Path) -> None:
-    if not root.exists():
+    if not _safe_exists(root):
         return
     for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
         for fn in filenames:
             if fn.endswith(TEMP_SUFFIXES):
-                try:
-                    (Path(dirpath) / fn).unlink()
-                except OSError:
-                    pass
+                _safe_unlink(Path(dirpath) / fn)
 
 
 def flush_drivefs_before_exit() -> None:
     """Best-effort flush of pending FUSE DriveFS / rclone writes before VM teardown."""
-    if not _wrote_via_fuse or not DRIVE_MOUNT_ROOT.exists():
-        return
-    if os.environ.get("COLABD_SKIP_DRIVE_FLUSH") == "1":
+    if not _wrote_via_fuse or not _safe_exists(DRIVE_MOUNT_ROOT) or os.environ.get("COLABD_SKIP_DRIVE_FLUSH") == "1":
         return
     emit_telemetry(drive_io_state="flushing", drive_io_detail="退出前正在刷新云盘 FUSE 写缓存至 Google Drive...")
     log("[DRIVE] 检测到本次曾通过 FUSE 写入 Google Drive，正在执行退出前刷盘...")
@@ -455,7 +463,7 @@ def flush_drivefs_before_exit() -> None:
             mp_str = mp_marker.read_text(encoding="utf-8").strip() or mp_str
         except OSError:
             pass
-    # Distinguish active rclone mount (mounted directly on MyDrive) from Colab DriveFS (mounted on /content/drive)
+
     rclone_mounted = bool(mp_str and os.path.ismount(mp_str))
     rclone_rc_alive = False
     if (rclone_mounted or mp_marker.is_file() or rc_addr) and rc_addr:
@@ -473,34 +481,27 @@ def flush_drivefs_before_exit() -> None:
                 rclone_rc_alive = True
                 dc = st.get("diskCache") if isinstance(st, dict) else None
                 if not isinstance(dc, dict) or (
-                    int(dc.get("uploadsInProgress") or 0) == 0
-                    and int(dc.get("uploadsQueued") or 0) == 0
+                    int(dc.get("uploadsInProgress") or 0) == 0 and int(dc.get("uploadsQueued") or 0) == 0
                 ):
                     break
             except Exception:
                 break
             time.sleep(1.0)
+
     if rclone_mounted or rclone_rc_alive:
         for umount_cmd in (["fusermount3", "-u", mp_str], ["fusermount", "-u", mp_str]):
             if shutil.which(umount_cmd[0]):
                 res = subprocess.run(umount_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
                 if res.returncode == 0:
-                    for marker in (rc_addr_file, mp_marker):
-                        try:
-                            marker.unlink(missing_ok=True)
-                        except OSError:
-                            pass
+                    _safe_unlink(rc_addr_file)
+                    _safe_unlink(mp_marker)
                     log("[DRIVE] rclone VFS 缓存刷新并卸载完成。")
                     return
         log("[DRIVE] 已完成 os.sync() 与 rclone VFS 刷盘检查。")
         return
-    # Clean stale rclone markers if DriveFS is currently mounted instead
-    for marker in (rc_addr_file, mp_marker):
-        try:
-            marker.unlink(missing_ok=True)
-        except OSError:
-            pass
 
+    _safe_unlink(rc_addr_file)
+    _safe_unlink(mp_marker)
     try:
         from google.colab import drive as _colab_drive  # type: ignore
 
@@ -528,27 +529,21 @@ def terminate_all(*_args: Any) -> None:
         except Exception:
             pass
 
-    for p in reversed(procs):
-        if p and p.poll() is None:
-            try:
-                os.killpg(p.pid, signal.SIGTERM)
-            except Exception:
+    for sig, wait_s in ((signal.SIGTERM, 2.0), (signal.SIGKILL, 0.0)):
+        for p in reversed(procs):
+            if p and p.poll() is None:
                 try:
-                    p.terminate()
+                    os.killpg(p.pid, sig)
                 except Exception:
-                    pass
-    time.sleep(2)
-    for p in reversed(procs):
-        if p and p.poll() is None:
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except Exception:
-                try:
-                    p.kill()
-                except Exception:
-                    pass
+                    try:
+                        p.terminate() if sig == signal.SIGTERM else p.kill()
+                    except Exception:
+                        pass
+        if wait_s:
+            time.sleep(wait_s)
+
     cleanup_temp_files(Path(CUSTOM_MODELS_DIR))
-    if DRIVE_MOUNT_ROOT.exists():
+    if _safe_exists(DRIVE_MOUNT_ROOT):
         cleanup_temp_files(Path(DRIVE_CACHE_DIR))
         flush_drivefs_before_exit()
     sys.exit(0)
@@ -579,7 +574,7 @@ def ensure_symlink(link_path: Path, target_dir: Path) -> None:
 
 
 def list_valid_shards(folder: Path) -> List[Tuple[Path, Path, int]]:
-    if not folder.exists():
+    if not _safe_exists(folder):
         return []
     found: List[Tuple[Path, Path, int]] = []
     for root, dirs, files in os.walk(folder, followlinks=False):
@@ -588,9 +583,7 @@ def list_valid_shards(folder: Path) -> List[Tuple[Path, Path, int]]:
             if fn.startswith(".") or fn.endswith(TEMP_SUFFIXES):
                 continue
             fp = Path(root) / fn
-            if fp.is_symlink():
-                continue
-            if fp.suffix.lower() in SHARD_SUFFIXES:
+            if not fp.is_symlink() and fp.suffix.lower() in SHARD_SUFFIXES:
                 try:
                     sz = fp.stat().st_size
                     if sz > 0:
@@ -601,20 +594,29 @@ def list_valid_shards(folder: Path) -> List[Tuple[Path, Path, int]]:
 
 
 def decide_ram_residency(vram_gb: float, ram_gb: float) -> bool:
-    if ENGINE_TYPE == "strata":
-        return False
-    if EXPERT_RAM_POLICY == "allow_disk":
+    if ENGINE_TYPE == "strata" or EXPERT_RAM_POLICY == "allow_disk":
         return False
     if EXPERT_RAM_POLICY == "force_ram":
         return True
-    needed = WHOLE_MODEL_MEM_GB.get(MODEL_PRESET, 140)
-    return (vram_gb + ram_gb) >= needed
+    return (vram_gb + ram_gb) >= WHOLE_MODEL_MEM_GB.get(MODEL_PRESET, 140)
+
+
+def _set_cli_flag(args: List[str], flag: str, value: str) -> bool:
+    if flag in args:
+        i = args.index(flag)
+        if i + 1 < len(args) and args[i + 1] != value:
+            args[i + 1] = value
+            return True
+        return False
+    args.extend([flag, value])
+    return True
 
 
 def patch_existing_maya_configs(maya_dir: Path, ram_resident: bool) -> None:
     target_flag = "off" if ram_resident else ("on" if EXPERT_RAM_POLICY == "allow_disk" else None)
     want_ablate_default = MAYA_ABLATION == "on" and MAYA_ABLATE_DEFAULT == "on"
-    if not target_flag and not want_ablate_default:
+    want_kv = bool(STRATA_KV_FORMAT and STRATA_KV_FORMAT != "auto")
+    if not (target_flag or want_ablate_default or want_kv):
         return
     for cfg_path in maya_dir.glob("maya-*.json"):
         try:
@@ -623,39 +625,23 @@ def patch_existing_maya_configs(maya_dir: Path, ram_resident: bool) -> None:
             changed = False
             if isinstance(args, list):
                 if target_flag:
-                    if "--mmap-experts" in args:
-                        i = args.index("--mmap-experts")
-                        if i + 1 < len(args) and args[i + 1] != target_flag:
-                            args[i + 1] = target_flag
-                            changed = True
-                    else:
-                        args.extend(["--mmap-experts", target_flag])
-                        changed = True
+                    changed |= _set_cli_flag(args, "--mmap-experts", target_flag)
                 if want_ablate_default and ("--ablate" in args or isinstance(data.get("ablate"), dict)):
-                    if "--ablate-default" in args:
-                        i = args.index("--ablate-default")
-                        if i + 1 < len(args) and args[i + 1] != "on":
-                            args[i + 1] = "on"
-                            changed = True
-                    else:
-                        args.extend(["--ablate-default", "on"])
-                        changed = True
+                    changed |= _set_cli_flag(args, "--ablate-default", "on")
                     if isinstance(data.get("ablate"), dict) and data["ablate"].get("default") != "on":
                         data["ablate"]["default"] = "on"
                         changed = True
-                if STRATA_KV_FORMAT and STRATA_KV_FORMAT != "auto":
-                    if "--kv" in args:
-                        i = args.index("--kv")
-                        if i + 1 < len(args) and args[i + 1] != STRATA_KV_FORMAT:
-                            args[i + 1] = STRATA_KV_FORMAT
-                            changed = True
-                    else:
-                        args.extend(["--kv", STRATA_KV_FORMAT])
-                        changed = True
+                if want_kv:
+                    changed |= _set_cli_flag(args, "--kv", STRATA_KV_FORMAT)
             if changed:
                 cfg_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         except Exception:
             pass
+
+
+# ==============================================================================
+# Hugging Face Local Multi-Threaded Range & Direct-to-Drive Transport
+# ==============================================================================
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -683,10 +669,7 @@ def _hf_resolve_url(repo: str, filename: str) -> str:
 
 
 def _probe_hf_file(url: str, optional: bool = False) -> Tuple[Optional[int], bool, str, bool]:
-    """Probe HF URL via `GET Range: bytes=0-0`.
-
-    Returns `(total_bytes, supports_range, final_url, skipped_optional)`.
-    """
+    """Probe HF URL via `GET Range: bytes=0-0` -> `(total_bytes, supports_range, final_url, skipped_optional)`."""
     req = urllib.request.Request(url, headers=_hf_headers({"Range": "bytes=0-0"}))
     try:
         with urllib.request.urlopen(req, timeout=45) as resp:
@@ -694,15 +677,13 @@ def _probe_hf_file(url: str, optional: bool = False) -> Tuple[Optional[int], boo
             final_url = resp.geturl() or url
             cr = resp.headers.get("Content-Range", "")
             cl = resp.headers.get("Content-Length", "")
-            # Drain the 1-byte probe body so connection closes cleanly
             resp.read(16)
             if status == 206 and "/" in cr:
                 total_str = cr.rsplit("/", 1)[-1].strip()
                 if total_str.isdigit():
                     return int(total_str), True, final_url, False
             if cl.isdigit():
-                supports_r = resp.headers.get("Accept-Ranges", "").lower() == "bytes"
-                return int(cl), supports_r, final_url, False
+                return int(cl), (resp.headers.get("Accept-Ranges", "").lower() == "bytes"), final_url, False
             return None, False, final_url, False
     except urllib.error.HTTPError as exc:
         if optional and exc.code in (404, 403):
@@ -722,8 +703,7 @@ def _download_hf_local_single(url: str, dst: Path, optional: bool = False) -> Op
     part_path = dst.with_name(dst.name + ".part")
     existing = part_path.stat().st_size if part_path.is_file() else 0
 
-    req_headers = _hf_headers({"Range": f"bytes={existing}-"} if existing > 0 else None)
-    req = urllib.request.Request(url, headers=req_headers)
+    req = urllib.request.Request(url, headers=_hf_headers({"Range": f"bytes={existing}-"} if existing > 0 else None))
     try:
         resp = urllib.request.urlopen(req, timeout=45)
     except urllib.error.HTTPError as exc:
@@ -749,35 +729,21 @@ def _download_hf_local_single(url: str, dst: Path, optional: bool = False) -> Op
         total = (existing + remaining) if remaining is not None else None
         mode = "ab" if existing > 0 and status == 206 else "wb"
 
-        if total:
-            log(f"[HF] 开始下载 {dst.name} ({total / (1024**3):.2f} GiB, 单流)...")
-        else:
-            log(f"[HF] 开始下载 {dst.name} ...")
+        log(f"[HF] 开始下载 {dst.name}" + (f" ({total / (1024**3):.2f} GiB, 单流)..." if total else " ..."))
         emit_telemetry(phase=f"下载 {dst.name}")
 
         written = existing
-        start_t = time.time()
-        last_report = start_t
-        buf_size = 8 * 1024 * 1024
+        start_t = last_report = time.time()
         with part_path.open(mode) as fh:
             while True:
-                chunk = resp.read(buf_size)
+                chunk = resp.read(8 * 1024 * 1024)
                 if not chunk:
                     break
                 fh.write(chunk)
                 written += len(chunk)
                 now = time.time()
                 if now - last_report >= 4.0:
-                    elapsed = max(now - start_t, 0.1)
-                    mb_s = ((written - existing) / (1024 ** 2)) / elapsed
-                    if total and total > 0:
-                        pct = min(100.0, (written / total) * 100.0)
-                        log(
-                            f"[HF] {dst.name}: {pct:.1f}% "
-                            f"({written/(1024**3):.2f}/{total/(1024**3):.2f} GiB, {mb_s:.1f} MB/s)"
-                        )
-                    else:
-                        log(f"[HF] {dst.name}: {written/(1024**3):.2f} GiB ({mb_s:.1f} MB/s)")
+                    log(f"[HF] {_format_transfer_progress(dst.name, written, total, written - existing, start_t)}")
                     refresh_disk_metrics()
                     last_report = now
 
@@ -794,20 +760,18 @@ def _download_hf_local_multipart(url: str, dst: Path, total: int, workers: int) 
     dst.parent.mkdir(parents=True, exist_ok=True)
     part_path = dst.with_name(dst.name + ".part")
     meta_path = dst.with_name(dst.name + ".part.meta.json")
-
-    if total >= 128 * 1024 * 1024:
-        chunk_size = 16 * 1024 * 1024
-    else:
-        chunk_size = max(256 * 1024, (total + (workers * 2) - 1) // (workers * 2))
+    chunk_size = (
+        16 * 1024 * 1024
+        if total >= 128 * 1024 * 1024
+        else max(256 * 1024, (total + (workers * 2) - 1) // (workers * 2))
+    )
 
     chunks: List[Tuple[int, int, int]] = []
-    idx = 0
     pos = 0
     while pos < total:
         end = min(total - 1, pos + chunk_size - 1)
-        chunks.append((idx, pos, end))
+        chunks.append((len(chunks), pos, end))
         pos = end + 1
-        idx += 1
 
     done_indices = set()
     resuming = False
@@ -816,25 +780,19 @@ def _download_hf_local_multipart(url: str, dst: Path, total: int, workers: int) 
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
             if meta.get("total") == total and meta.get("chunk_size") == chunk_size:
                 done_indices = {int(i) for i in meta.get("done", []) if 0 <= int(i) < len(chunks)}
-                resuming = len(done_indices) > 0
+                resuming = bool(done_indices)
         except Exception:
             done_indices = set()
 
     if not resuming:
         with part_path.open("wb") as fh:
             fh.truncate(total)
-        meta_path.write_text(
-            json.dumps({"total": total, "chunk_size": chunk_size, "done": []}),
-            encoding="utf-8",
-        )
+        meta_path.write_text(json.dumps({"total": total, "chunk_size": chunk_size, "done": []}), encoding="utf-8")
 
     pending = [c for c in chunks if c[0] not in done_indices]
     already_bytes = sum((c[2] - c[1] + 1) for c in chunks if c[0] in done_indices)
 
-    log(
-        f"[HF] 开始并发下载 {dst.name} ({total / (1024**3):.2f} GiB, "
-        f"{workers} 线程, {len(pending)}/{len(chunks)} 待拉分块)..."
-    )
+    log(f"[HF] 开始并发下载 {dst.name} ({total / (1024**3):.2f} GiB, {workers} 线程, {len(pending)}/{len(chunks)} 待拉分块)...")
     emit_telemetry(phase=f"并发下载 {dst.name} ({workers}x)")
 
     state_lock = threading.Lock()
@@ -854,7 +812,6 @@ def _download_hf_local_multipart(url: str, dst: Path, total: int, workers: int) 
                     data = resp.read()
                 if len(data) != expected:
                     raise IOError(f"分块字节数不匹配 ({len(data)} != {expected})")
-                # POSIX atomic positioned write (thread-safe without shared file offset)
                 written_chunk = 0
                 mv = memoryview(data)
                 while written_chunk < expected:
@@ -868,11 +825,8 @@ def _download_hf_local_multipart(url: str, dst: Path, total: int, workers: int) 
                     progress["new_bytes"] += expected
                     now = time.time()
                     if now - progress["last_report"] >= 4.0 or len(done_indices) == len(chunks):
-                        pct = min(100.0, (progress["bytes"] / total) * 100.0)
-                        mb_s = (progress["new_bytes"] / (1024 ** 2)) / max(now - progress["start_t"], 0.1)
                         log(
-                            f"[HF] {dst.name} ({workers}x): {pct:.1f}% "
-                            f"({progress['bytes']/(1024**3):.2f}/{total/(1024**3):.2f} GiB, {mb_s:.1f} MB/s)"
+                            f"[HF] {_format_transfer_progress(f'{dst.name} ({workers}x)', progress['bytes'], total, progress['new_bytes'], progress['start_t'])}"
                         )
                         try:
                             meta_path.write_text(
@@ -893,34 +847,23 @@ def _download_hf_local_multipart(url: str, dst: Path, total: int, workers: int) 
     try:
         if pending:
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                futs = [pool.submit(fetch_chunk, ci, st, ed) for ci, st, ed in pending]
-                for fut in as_completed(futs):
+                for fut in as_completed([pool.submit(fetch_chunk, ci, st, ed) for ci, st, ed in pending]):
                     fut.result()
     finally:
         os.close(fd)
 
     if len(done_indices) != len(chunks) or part_path.stat().st_size != total:
         raise IOError(f"{dst.name} 并发下载校验不完整")
-    try:
-        meta_path.unlink(missing_ok=True)
-    except OSError:
-        pass
+    _safe_unlink(meta_path)
     os.replace(part_path, dst)
     refresh_disk_metrics()
-    elapsed_all = max(time.time() - progress["start_t"], 0.1)
-    avg_mb_s = (progress["new_bytes"] / (1024 ** 2)) / elapsed_all
+    avg_mb_s = (progress["new_bytes"] / (1024 ** 2)) / max(time.time() - progress["start_t"], 0.1)
     log(f"[HF] 并发下载完成: {dst.name} ({total / (1024**3):.2f} GiB, 均速 {avg_mb_s:.1f} MB/s)")
     return dst
 
 
-_drive_token_cache: Dict[str, Any] = {"token": "", "expires_at": 0.0, "quota_project": ""}
-
-
 def _drive_api_headers(token: str, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
-    headers: Dict[str, str] = {
-        "Authorization": f"Bearer {token}",
-        "User-Agent": "colabd/0.2",
-    }
+    headers: Dict[str, str] = {"Authorization": f"Bearer {token}", "User-Agent": "colabd/0.2"}
     qp = str(_drive_token_cache.get("quota_project") or DRIVE_QUOTA_PROJECT or "").strip()
     if qp:
         headers["X-Goog-User-Project"] = qp
@@ -930,46 +873,37 @@ def _drive_api_headers(token: str, extra: Optional[Dict[str, str]] = None) -> Di
 
 
 def _token_has_drive_scope(access_token: str) -> bool:
-    """Verify via OAuth2 tokeninfo that `access_token` genuinely carries full Drive scope."""
     if not access_token:
         return False
     base = (os.environ.get("COLABD_TOKENINFO_URL") or _DEFAULT_TOKENINFO_URL).rstrip("?")
     qs = urllib.parse.urlencode({"access_token": access_token})
     try:
-        req = urllib.request.Request(f"{base}?{qs}", method="GET")
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(urllib.request.Request(f"{base}?{qs}", method="GET"), timeout=10) as resp:
             info = json.loads(resp.read().decode("utf-8", errors="replace"))
-        if isinstance(info, dict):
-            scopes = set(str(info.get("scope") or "").split())
-            return DRIVE_FULL_SCOPE in scopes
+        return isinstance(info, dict) and DRIVE_FULL_SCOPE in set(str(info.get("scope") or "").split())
     except Exception:
         return False
-    return False
 
 
 def _probe_drive_api_access(access_token: str, quota_project: str = "") -> bool:
-    """Verify that `access_token` can actually call Google Drive API v3 (not blocked by 403 quota project)."""
     if not access_token:
         return False
     if os.environ.get("COLABD_SKIP_DRIVE_API_PROBE") == "1":
         return True
     headers: Dict[str, str] = {"Authorization": f"Bearer {access_token}", "User-Agent": "colabd/0.2"}
-    qp = quota_project.strip()
-    if qp:
-        headers["X-Goog-User-Project"] = qp
-    req = urllib.request.Request(f"{DRIVE_API_BASE}/about?fields=user", headers=headers, method="GET")
+    if quota_project.strip():
+        headers["X-Goog-User-Project"] = quota_project.strip()
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(
+            urllib.request.Request(f"{DRIVE_API_BASE}/about?fields=user", headers=headers, method="GET"), timeout=10
+        ) as resp:
             return 200 <= getattr(resp, "status", 200) < 300
     except urllib.error.HTTPError as exc:
-        err_txt = ""
         try:
             err_txt = exc.read().decode("utf-8", errors="replace").lower()
         except Exception:
-            pass
-        if exc.code == 403 and any(
-            m in err_txt for m in ("quota project", "has not been used in project", "accessnotconfigured", "service_disabled", "x-goog-user-project")
-        ):
+            err_txt = ""
+        if exc.code == 403 and any(m in err_txt for m in _QUOTA_PROJECT_ERR_MARKERS):
             log(
                 "[DRIVE-API][WARN] Drive API 返回 HTTP 403 需要 GCP Quota Project "
                 "(请在本地设置 DRIVE_QUOTA_PROJECT，或使用自定义 Desktop OAuth 客户端 ~/.colab-cli-oauth-config.json)。"
@@ -979,8 +913,25 @@ def _probe_drive_api_access(access_token: str, quota_project: str = "") -> bool:
         return False
 
 
+def _iter_vm_adc_candidates() -> Iterable[Path]:
+    raw_cands: List[Path] = []
+    for env_key, default_val in (
+        ("GOOGLE_APPLICATION_CREDENTIALS", ""),
+        ("COLABD_VM_ADC_FILE", "/content/.config/application_default_credentials.json"),
+    ):
+        val = os.environ.get(env_key, default_val).strip()
+        if val:
+            raw_cands.append(Path(os.path.expanduser(val)))
+    raw_cands.append(Path.home() / ".config" / "gcloud" / "application_default_credentials.json")
+    seen = set()
+    for cand in raw_cands:
+        key = str(cand)
+        if key not in seen:
+            seen.add(key)
+            yield cand
+
+
 def _refresh_drive_token_from_adc_file(cand: Path) -> Optional[Tuple[str, float, str]]:
-    """Strip downgraded token/expiry/scopes from an authorized_user ADC JSON and mint a Drive token."""
     if not cand or not cand.is_file():
         return None
     try:
@@ -1002,12 +953,7 @@ def _refresh_drive_token_from_adc_file(cand: Path) -> Optional[Tuple[str, float,
         or str(raw.get("token_uri") or "").strip()
         or _DEFAULT_TOKEN_URI
     )
-    quota_project = (
-        DRIVE_QUOTA_PROJECT
-        or os.environ.get("COLABD_DRIVE_QUOTA_PROJECT", "").strip()
-        or os.environ.get("GOOGLE_CLOUD_QUOTA_PROJECT", "").strip()
-        or str(raw.get("quota_project_id") or "").strip()
-    )
+    quota_project = _resolve_quota_project(str(raw.get("quota_project_id") or ""))
     form = urllib.parse.urlencode(
         {
             "grant_type": "refresh_token",
@@ -1019,10 +965,7 @@ def _refresh_drive_token_from_adc_file(cand: Path) -> Optional[Tuple[str, float,
     ).encode("utf-8")
     try:
         req = urllib.request.Request(
-            token_uri,
-            data=form,
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
-            method="POST",
+            token_uri, data=form, headers={"Content-Type": "application/x-www-form-urlencoded"}, method="POST"
         )
         with urllib.request.urlopen(req, timeout=15) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
@@ -1031,8 +974,7 @@ def _refresh_drive_token_from_adc_file(cand: Path) -> Optional[Tuple[str, float,
     if not isinstance(data, dict) or not data.get("access_token"):
         return None
     tok = str(data["access_token"])
-    granted = set(str(data.get("scope") or "").split())
-    if DRIVE_FULL_SCOPE not in granted and not _token_has_drive_scope(tok):
+    if DRIVE_FULL_SCOPE not in set(str(data.get("scope") or "").split()) and not _token_has_drive_scope(tok):
         return None
     if not _probe_drive_api_access(tok, quota_project=quota_project):
         return None
@@ -1043,63 +985,20 @@ def _refresh_drive_token_from_adc_file(cand: Path) -> Optional[Tuple[str, float,
     return tok, time.time() + max(60, expires_in), quota_project
 
 
-def _get_drive_api_token(force_refresh: bool = False) -> Optional[str]:
-    """Acquire (or force-refresh) a verified full-Drive OAuth access token on the Colab VM.
+def _cache_drive_token(tok: str, expires_at: float, quota_project: str) -> str:
+    _drive_token_cache["token"] = tok
+    _drive_token_cache["expires_at"] = expires_at
+    _drive_token_cache["quota_project"] = quota_project
+    return tok
 
-    Checks in order:
-      1. `COLABD_DRIVE_ACCESS_TOKEN` env var (for tests / explicit injection).
-      2. In-memory cached Drive-scoped token (unless `force_refresh=True` or near expiry).
-      3. Persistent `authorized_user` ADC files on disk (`GOOGLE_APPLICATION_CREDENTIALS`,
-         `/content/.config/application_default_credentials.json`,
-         `~/.config/gcloud/application_default_credentials.json`), explicitly stripping any
-         downgraded `token`/`expiry`/`scopes`, preserving `quota_project_id`, requesting `drive`
-         scope, and verifying live Drive API access so auth survives `colab restart-kernel`
-         without false positives.
-      4. `google.auth.default(scopes=[drive])` (for service accounts / metadata creds),
-         verified for actual `drive` scope & Drive API access.
-      5. `gcloud auth print-access-token` verified for actual `drive` scope & Drive API access.
-    """
-    env_tok = os.environ.get("COLABD_DRIVE_ACCESS_TOKEN", "").strip()
-    if env_tok:
-        if DRIVE_QUOTA_PROJECT and not _drive_token_cache["quota_project"]:
-            _drive_token_cache["quota_project"] = DRIVE_QUOTA_PROJECT
-        return env_tok
 
-    if not force_refresh and _drive_token_cache["token"] and time.time() < (_drive_token_cache["expires_at"] - 120.0):
-        return str(_drive_token_cache["token"])
-
-    adc_candidates: List[Path] = []
-    env_adc = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
-    if env_adc:
-        adc_candidates.append(Path(os.path.expanduser(env_adc)))
-    vm_adc = os.environ.get("COLABD_VM_ADC_FILE", "/content/.config/application_default_credentials.json").strip()
-    if vm_adc:
-        adc_candidates.append(Path(os.path.expanduser(vm_adc)))
-    adc_candidates.append(Path.home() / ".config" / "gcloud" / "application_default_credentials.json")
-
-    seen_adc = set()
-    for cand in adc_candidates:
-        key = str(cand)
-        if key in seen_adc:
-            continue
-        seen_adc.add(key)
-        res = _refresh_drive_token_from_adc_file(cand)
-        if res is not None:
-            tok, exp_ts, qp = res
-            _drive_token_cache["token"] = tok
-            _drive_token_cache["expires_at"] = exp_ts
-            _drive_token_cache["quota_project"] = qp
-            return tok
-
+def _get_google_auth_default_drive_token(force_refresh: bool) -> Optional[Tuple[str, str]]:
     try:
         import google.auth  # type: ignore
         from google.auth.transport.requests import Request as _GReq  # type: ignore
 
         os.environ.setdefault("GCE_METADATA_TIMEOUT", "1")
-        _orig_gce = None
-        _meta_mod = None
-        _orig_proj = None
-        _csdk_mod = None
+        _orig_gce = _meta_mod = _orig_proj = _csdk_mod = None
         if sys.platform != "linux" and not os.environ.get("GCE_METADATA_HOST"):
             try:
                 from google.auth.compute_engine import _metadata as _meta_mod  # type: ignore
@@ -1128,40 +1027,44 @@ def _get_drive_api_token(force_refresh: bool = False) -> Optional[str]:
         if force_refresh or not creds.valid or not creds.token:
             creds.refresh(_GReq())
         granted = set(getattr(creds, "granted_scopes", None) or [])
-        qp = (
-            DRIVE_QUOTA_PROJECT
-            or os.environ.get("COLABD_DRIVE_QUOTA_PROJECT", "").strip()
-            or os.environ.get("GOOGLE_CLOUD_QUOTA_PROJECT", "").strip()
-            or str(getattr(creds, "quota_project_id", "") or "").strip()
-        )
+        qp = _resolve_quota_project(str(getattr(creds, "quota_project_id", "") or ""))
         if creds.token and (DRIVE_FULL_SCOPE in granted or _token_has_drive_scope(str(creds.token))):
             tok = str(creds.token)
             if _probe_drive_api_access(tok, quota_project=qp):
-                _drive_token_cache["token"] = tok
-                _drive_token_cache["expires_at"] = time.time() + 1800.0
-                _drive_token_cache["quota_project"] = qp
-                return tok
+                return tok, qp
     except Exception:
         pass
+    return None
+
+
+def _get_drive_api_token(force_refresh: bool = False) -> Optional[str]:
+    """Acquire (or force-refresh) a verified full-Drive OAuth access token on the Colab VM."""
+    env_tok = os.environ.get("COLABD_DRIVE_ACCESS_TOKEN", "").strip()
+    if env_tok:
+        if DRIVE_QUOTA_PROJECT and not _drive_token_cache["quota_project"]:
+            _drive_token_cache["quota_project"] = DRIVE_QUOTA_PROJECT
+        return env_tok
+
+    if not force_refresh and _drive_token_cache["token"] and time.time() < (_drive_token_cache["expires_at"] - 120.0):
+        return str(_drive_token_cache["token"])
+
+    for cand in _iter_vm_adc_candidates():
+        res = _refresh_drive_token_from_adc_file(cand)
+        if res is not None:
+            return _cache_drive_token(*res)
+
+    ga_res = _get_google_auth_default_drive_token(force_refresh)
+    if ga_res is not None:
+        return _cache_drive_token(ga_res[0], time.time() + 1800.0, ga_res[1])
 
     if os.environ.get("COLABD_DISABLE_GCLOUD_TOKEN_FALLBACK") != "1" and shutil.which("gcloud"):
         try:
             tok = subprocess.check_output(
-                ["gcloud", "auth", "print-access-token"],
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=15,
+                ["gcloud", "auth", "print-access-token"], stderr=subprocess.DEVNULL, text=True, timeout=15
             ).strip()
-            qp = (
-                DRIVE_QUOTA_PROJECT
-                or os.environ.get("COLABD_DRIVE_QUOTA_PROJECT", "").strip()
-                or os.environ.get("GOOGLE_CLOUD_QUOTA_PROJECT", "").strip()
-            )
+            qp = _resolve_quota_project("")
             if tok and _token_has_drive_scope(tok) and _probe_drive_api_access(tok, quota_project=qp):
-                _drive_token_cache["token"] = tok
-                _drive_token_cache["expires_at"] = time.time() + 1800.0
-                _drive_token_cache["quota_project"] = qp
-                return tok
+                return _cache_drive_token(tok, time.time() + 1800.0, qp)
         except Exception:
             pass
     return None
@@ -1174,9 +1077,8 @@ def _drive_api_request_json(token: str, method: str, url: str, body: Optional[Di
     refreshed_401 = False
     for attempt in range(4):
         extra = {"Content-Type": "application/json; charset=utf-8"} if data_bytes is not None else None
-        headers = _drive_api_headers(cur_token, extra=extra)
         try:
-            req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
+            req = urllib.request.Request(url, data=data_bytes, headers=_drive_api_headers(cur_token, extra=extra), method=method)
             with urllib.request.urlopen(req, timeout=45) as resp:
                 raw = resp.read().decode("utf-8", errors="replace").strip()
                 return json.loads(raw) if raw else {}
@@ -1185,8 +1087,7 @@ def _drive_api_request_json(token: str, method: str, url: str, body: Optional[Di
             if exc.code == 401 and not refreshed_401:
                 new_tok = _get_drive_api_token(force_refresh=True)
                 if new_tok:
-                    cur_token = new_tok
-                    refreshed_401 = True
+                    cur_token, refreshed_401 = new_tok, True
                     continue
             if exc.code in (429, 500, 502, 503, 504) and attempt < 3:
                 time.sleep(min(15.0, 2.0 * (2 ** attempt)))
@@ -1215,12 +1116,10 @@ def _drive_ensure_folder_path(token: str, folder_parts: List[str]) -> str:
         if key in _drive_folder_cache:
             parent_id = _drive_folder_cache[key]
             continue
-        q = (
-            f"name='{_escape_drive_q(part)}' and '{parent_id}' in parents "
-            "and mimeType='application/vnd.google-apps.folder' and trashed=false"
+        q = f"name='{_escape_drive_q(part)}' and '{parent_id}' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false"
+        res = _drive_api_request_json(
+            token, "GET", f"{DRIVE_API_BASE}/files?{urllib.parse.urlencode({'q': q, 'fields': 'files(id,name)', 'pageSize': '5'})}"
         )
-        qs = urllib.parse.urlencode({"q": q, "fields": "files(id,name)", "pageSize": "5"})
-        res = _drive_api_request_json(token, "GET", f"{DRIVE_API_BASE}/files?{qs}")
         files = res.get("files") or []
         if files and files[0].get("id"):
             parent_id = str(files[0]["id"])
@@ -1229,11 +1128,7 @@ def _drive_ensure_folder_path(token: str, folder_parts: List[str]) -> str:
                 token,
                 "POST",
                 f"{DRIVE_API_BASE}/files?fields=id",
-                {
-                    "name": part,
-                    "mimeType": "application/vnd.google-apps.folder",
-                    "parents": [parent_id],
-                },
+                {"name": part, "mimeType": "application/vnd.google-apps.folder", "parents": [parent_id]},
             )
             parent_id = str(created["id"])
         _drive_folder_cache[key] = parent_id
@@ -1243,38 +1138,30 @@ def _drive_ensure_folder_path(token: str, folder_parts: List[str]) -> str:
 def _drive_find_file(token: str, parent_id: str, filename: str) -> Optional[Dict[str, Any]]:
     q = f"name='{_escape_drive_q(filename)}' and '{parent_id}' in parents and trashed=false"
     qs = urllib.parse.urlencode({"q": q, "fields": "files(id,name,size,md5Checksum)", "pageSize": "5"})
-    res = _drive_api_request_json(token, "GET", f"{DRIVE_API_BASE}/files?{qs}")
-    files = res.get("files") or []
+    files = (_drive_api_request_json(token, "GET", f"{DRIVE_API_BASE}/files?{qs}").get("files") or [])
     return files[0] if files else None
 
 
 def _drive_start_resumable_session(
-    token: str,
-    parent_id: str,
-    filename: str,
-    total: Optional[int],
-    existing_file_id: Optional[str] = None,
+    token: str, parent_id: str, filename: str, total: Optional[int], existing_file_id: Optional[str] = None
 ) -> Tuple[str, str]:
     if existing_file_id:
-        url = f"{DRIVE_UPLOAD_BASE}/files/{existing_file_id}?uploadType=resumable&fields=id,name,size"
-        method = "PATCH"
-        meta_body: Dict[str, Any] = {"name": filename}
+        url, method, meta_body = f"{DRIVE_UPLOAD_BASE}/files/{existing_file_id}?uploadType=resumable&fields=id,name,size", "PATCH", {"name": filename}
     else:
-        url = f"{DRIVE_UPLOAD_BASE}/files?uploadType=resumable&fields=id,name,size"
-        method = "POST"
-        meta_body = {"name": filename, "parents": [parent_id]}
+        url, method, meta_body = f"{DRIVE_UPLOAD_BASE}/files?uploadType=resumable&fields=id,name,size", "POST", {"name": filename, "parents": [parent_id]}
 
     cur_token = token
     refreshed_401 = False
-    for _attempt in range(2):
-        extra_hdrs: Dict[str, str] = {
+    for _ in range(2):
+        extra_hdrs = {
             "Content-Type": "application/json; charset=utf-8",
             "X-Upload-Content-Type": "application/octet-stream",
         }
         if total is not None:
             extra_hdrs["X-Upload-Content-Length"] = str(total)
-        headers = _drive_api_headers(cur_token, extra=extra_hdrs)
-        req = urllib.request.Request(url, data=json.dumps(meta_body).encode("utf-8"), headers=headers, method=method)
+        req = urllib.request.Request(
+            url, data=json.dumps(meta_body).encode("utf-8"), headers=_drive_api_headers(cur_token, extra=extra_hdrs), method=method
+        )
         try:
             with _NO_REDIRECT_OPENER.open(req, timeout=45) as resp:
                 loc = resp.headers.get("Location") or resp.headers.get("location")
@@ -1285,37 +1172,34 @@ def _drive_start_resumable_session(
             if exc.code == 401 and not refreshed_401:
                 new_tok = _get_drive_api_token(force_refresh=True)
                 if new_tok:
-                    cur_token = new_tok
-                    refreshed_401 = True
+                    cur_token, refreshed_401 = new_tok, True
                     continue
             raise
     raise RuntimeError("Drive Resumable Upload 创建会话失败")
 
 
+def _parse_308_range_next_offset(headers: Any, fallback: int) -> int:
+    rng = headers.get("Range") or headers.get("range") or ""
+    m = re.search(r"bytes=0-(\d+)", rng)
+    return (int(m.group(1)) + 1) if m else fallback
+
+
 def _drive_query_resumable_offset(token: str, upload_uri: str, total: Optional[int]) -> int:
-    total_str = str(total) if total is not None else "*"
     req = urllib.request.Request(
         upload_uri,
         data=b"",
         headers=_drive_api_headers(
             token,
-            extra={
-                "Content-Length": "0",
-                "Content-Range": f"bytes */{total_str}",
-            },
+            extra={"Content-Length": "0", "Content-Range": f"bytes */{total if total is not None else '*'}"},
         ),
         method="PUT",
     )
     try:
         with _NO_REDIRECT_OPENER.open(req, timeout=30) as resp:
-            if 200 <= getattr(resp, "status", 200) < 300 and total is not None:
-                return total
-            return 0
+            return total if (200 <= getattr(resp, "status", 200) < 300 and total is not None) else 0
     except urllib.error.HTTPError as exc:
         if exc.code == 308:
-            rng = exc.headers.get("Range") or exc.headers.get("range") or ""
-            m = re.search(r"bytes=0-(\d+)", rng)
-            return (int(m.group(1)) + 1) if m else 0
+            return _parse_308_range_next_offset(exc.headers, 0)
         raise
 
 
@@ -1330,40 +1214,29 @@ def _read_exact_chunk(stream: Any, size: int) -> bytes:
 
 
 def stream_hf_to_drive_api(
-    repo: str,
-    filename: str,
-    dst: Path,
-    token: str,
-    optional: bool = False,
+    repo: str, filename: str, dst: Path, token: str, optional: bool = False
 ) -> Optional[Path]:
     """Stream HF file directly into Google Drive via REST API v3 Resumable Upload (0 bytes local cache)."""
     rel_parts = _drive_rel_parts(dst)
     if not rel_parts:
         raise RuntimeError(f"无法解析 {dst} 相对 {DRIVE_MOUNT_ROOT} 的云盘路径")
 
-    url = _hf_resolve_url(repo, filename)
-    total, _supports_range, final_url, skipped = _probe_hf_file(url, optional=optional)
+    total, _supports_range, final_url, skipped = _probe_hf_file(_hf_resolve_url(repo, filename), optional=optional)
     if skipped:
         log(f"[HF][INFO] 可选伴随文件 {repo}/{filename} 不存在，跳过。")
         return None
 
-    folder_parts = rel_parts[:-1]
-    remote_name = rel_parts[-1]
+    folder_parts, remote_name = rel_parts[:-1], rel_parts[-1]
     parent_id = _drive_ensure_folder_path(token, folder_parts)
-    if _drive_token_cache["token"]:
-        token = str(_drive_token_cache["token"])
+    token = str(_drive_token_cache["token"] or token)
     existing = _drive_find_file(token, parent_id, remote_name)
-    if _drive_token_cache["token"]:
-        token = str(_drive_token_cache["token"])
+    token = str(_drive_token_cache["token"] or token)
     if existing and total is not None:
         try:
             if int(existing.get("size", -1)) == total and total > 0:
-                if DRIVE_MOUNT_ROOT.exists() and not dst.exists():
+                if _safe_exists(DRIVE_MOUNT_ROOT) and not _safe_exists(dst):
                     _refresh_rclone_vfs("/".join(folder_parts))
-                log(
-                    f"[DRIVE-API] 云盘已存在完整文件，原地复用跳过传输: "
-                    f"{'/'.join(rel_parts)} ({total / (1024**3):.2f} GiB)"
-                )
+                log(f"[DRIVE-API] 云盘已存在完整文件，原地复用跳过传输: {'/'.join(rel_parts)} ({total / (1024**3):.2f} GiB)")
                 return dst
         except (TypeError, ValueError):
             pass
@@ -1380,15 +1253,23 @@ def stream_hf_to_drive_api(
     )
 
     offset = 0
-    start_t = time.time()
-    last_report = start_t
+    start_t = last_report = time.time()
     resp_meta: Dict[str, Any] = {}
     hf_resp = None
 
     def open_hf_at(byte_offset: int) -> Any:
         hdrs = _hf_headers({"Range": f"bytes={byte_offset}-"} if byte_offset > 0 else None)
-        req = urllib.request.Request(final_url, headers=hdrs)
-        return urllib.request.urlopen(req, timeout=60)
+        return urllib.request.urlopen(urllib.request.Request(final_url, headers=hdrs), timeout=60)
+
+    def resync_if_advanced(chunk_start: int) -> bool:
+        nonlocal offset, hf_resp
+        acked = _drive_query_resumable_offset(token, upload_uri, total)
+        if acked != chunk_start:
+            offset = acked
+            hf_resp.close()
+            hf_resp = open_hf_at(offset)
+            return True
+        return False
 
     try:
         hf_resp = open_hf_at(0)
@@ -1400,8 +1281,7 @@ def stream_hf_to_drive_api(
                 break
 
             chunk_len = len(chunk)
-            chunk_start = offset
-            chunk_end = offset + chunk_len - 1
+            chunk_start, chunk_end = offset, offset + chunk_len - 1
             is_final = (total is not None and (chunk_end + 1) >= total) or (chunk_len < DRIVE_API_CHUNK_BYTES)
             cr_total = str(total) if total is not None else (str(chunk_end + 1) if is_final else "*")
 
@@ -1428,32 +1308,21 @@ def stream_hf_to_drive_api(
                         break
                 except urllib.error.HTTPError as exc:
                     if exc.code == 308:
-                        rng = exc.headers.get("Range") or exc.headers.get("range") or ""
-                        m = re.search(r"bytes=0-(\d+)", rng)
-                        offset = (int(m.group(1)) + 1) if m else (chunk_end + 1)
+                        offset = _parse_308_range_next_offset(exc.headers, chunk_end + 1)
                         uploaded_ok = True
                         break
                     if exc.code == 401 and attempt < 4:
-                        # OAuth access token expires after ~60m during multi-hour 100GB+ uploads: auto-refresh!
                         new_tok = _get_drive_api_token(force_refresh=True)
                         if new_tok:
                             token = new_tok
                             log("[DRIVE-API] 访问令牌已过期 (HTTP 401)，已自动刷新令牌并继续分块上传...")
-                            acked = _drive_query_resumable_offset(token, upload_uri, total)
-                            if acked != chunk_start:
-                                offset = acked
-                                hf_resp.close()
-                                hf_resp = open_hf_at(offset)
+                            if resync_if_advanced(chunk_start):
                                 uploaded_ok = True
                                 break
                             continue
                     if exc.code in (429, 500, 502, 503, 504) and attempt < 4:
                         time.sleep(min(20.0, 2.0 * (2 ** attempt)))
-                        acked = _drive_query_resumable_offset(token, upload_uri, total)
-                        if acked != chunk_start:
-                            offset = acked
-                            hf_resp.close()
-                            hf_resp = open_hf_at(offset)
+                        if resync_if_advanced(chunk_start):
                             uploaded_ok = True
                             break
                         continue
@@ -1462,11 +1331,7 @@ def stream_hf_to_drive_api(
                 except Exception as exc:
                     if attempt < 4:
                         time.sleep(min(20.0, 2.0 * (2 ** attempt)))
-                        acked = _drive_query_resumable_offset(token, upload_uri, total)
-                        if acked != chunk_start:
-                            offset = acked
-                            hf_resp.close()
-                            hf_resp = open_hf_at(offset)
+                        if resync_if_advanced(chunk_start):
                             uploaded_ok = True
                             break
                         continue
@@ -1477,12 +1342,7 @@ def stream_hf_to_drive_api(
 
             now = time.time()
             if now - last_report >= 4.0 or (total is not None and offset >= total):
-                mb_s = (offset / (1024 ** 2)) / max(now - start_t, 0.1)
-                if total and total > 0:
-                    pct = min(100.0, (offset / total) * 100.0)
-                    msg = f"{remote_name}: {pct:.1f}% ({offset/(1024**3):.2f}/{total/(1024**3):.2f} GiB, {mb_s:.1f} MB/s)"
-                else:
-                    msg = f"{remote_name}: {offset/(1024**3):.2f} GiB ({mb_s:.1f} MB/s)"
+                msg = _format_transfer_progress(remote_name, offset, total, offset, start_t)
                 log(f"[DRIVE-API] {msg}")
                 emit_telemetry(drive_io_state="streaming_api", drive_io_detail=msg)
                 refresh_disk_metrics()
@@ -1497,31 +1357,24 @@ def stream_hf_to_drive_api(
             except Exception:
                 pass
 
-    if total is not None and resp_meta.get("size") is not None:
-        if int(resp_meta["size"]) != total:
-            raise IOError(f"Drive API 服务端落盘字节数校验不一致 ({resp_meta['size']} != {total})")
+    if total is not None and resp_meta.get("size") is not None and int(resp_meta["size"]) != total:
+        raise IOError(f"Drive API 服务端落盘字节数校验不一致 ({resp_meta['size']} != {total})")
 
-    # Prompt rclone VFS cache refresh (if mounted via rclone) and wait briefly for FUSE mount visibility
-    if DRIVE_MOUNT_ROOT.exists():
+    if _safe_exists(DRIVE_MOUNT_ROOT):
         _refresh_rclone_vfs("/".join(folder_parts))
-    if DRIVE_MOUNT_ROOT.exists() and not dst.exists():
-        deadline = time.time() + 15.0
-        while time.time() < deadline:
-            if dst.exists():
-                break
-            time.sleep(0.5)
+        if not _safe_exists(dst):
+            deadline = time.time() + 15.0
+            while time.time() < deadline and not _safe_exists(dst):
+                time.sleep(0.5)
 
-    emit_telemetry(
-        drive_io_state="ready",
-        drive_io_detail=f"Drive API 已确认落盘: {remote_name}",
-    )
+    emit_telemetry(drive_io_state="ready", drive_io_detail=f"Drive API 已确认落盘: {remote_name}")
     log(f"[DRIVE-API] 服务端 HTTP 200 真落盘完成: {'/'.join(rel_parts)} ({offset / (1024**3):.2f} GiB, 0 本地缓存)")
     return dst
 
 
 def _wait_for_local_disk_headroom(filename: str) -> None:
     """Pause FUSE direct-write if VM local root disk drops below watermark while DriveFS drains its cache."""
-    target_local = WORK_DIR if WORK_DIR.exists() else Path("/")
+    target_local = WORK_DIR if _safe_exists(WORK_DIR) else Path("/")
     waited = 0.0
     warned = False
     while True:
@@ -1564,13 +1417,12 @@ def _download_hf_fuse_direct(repo: str, filename: str, dst: Path, optional: bool
     """Sequential direct-write to Google Drive FUSE mount with local disk watermark backpressure."""
     global _wrote_via_fuse
     dst.parent.mkdir(parents=True, exist_ok=True)
-    url = _hf_resolve_url(repo, filename)
-    total, _supports_range, final_url, skipped = _probe_hf_file(url, optional=optional)
+    total, _supports_range, final_url, skipped = _probe_hf_file(_hf_resolve_url(repo, filename), optional=optional)
     if skipped:
         log(f"[HF][INFO] 可选伴随文件 {repo}/{filename} 不存在，跳过。")
         return None
 
-    existing = dst.stat().st_size if (dst.exists() and not dst.is_symlink()) else 0
+    existing = dst.stat().st_size if (_safe_exists(dst) and not dst.is_symlink()) else 0
     if total is not None and total > 0 and existing == total:
         log(f"[DRIVE-FUSE] 云盘已存在完整文件，原地复用跳过下载: {dst.name} ({total / (1024**3):.2f} GiB)")
         return dst
@@ -1586,34 +1438,21 @@ def _download_hf_fuse_direct(repo: str, filename: str, dst: Path, optional: bool
         )
 
     _wait_for_local_disk_headroom(dst.name)
-
-    req_headers = _hf_headers({"Range": f"bytes={existing}-"} if existing > 0 else None)
-    req = urllib.request.Request(final_url, headers=req_headers)
-    resp = urllib.request.urlopen(req, timeout=60)
-    with resp:
+    req = urllib.request.Request(final_url, headers=_hf_headers({"Range": f"bytes={existing}-"} if existing > 0 else None))
+    with urllib.request.urlopen(req, timeout=60) as resp:
         status = getattr(resp, "status", 200)
         if existing > 0 and status != 206:
             existing = 0
         mode = "ab" if existing > 0 and status == 206 else "wb"
-        log(
-            f"[DRIVE-FUSE] 开始顺序直写至 Google Drive: {dst.name} "
-            f"({(total or 0) / (1024**3):.2f} GiB, 带本地盘水位背压)..."
-        )
-        emit_telemetry(
-            phase=f"FUSE 直写云盘 {dst.name}",
-            drive_io_state="writing_fuse",
-            drive_io_detail=f"FUSE 顺序直写 {dst.name}",
-        )
+        log(f"[DRIVE-FUSE] 开始顺序直写至 Google Drive: {dst.name} ({(total or 0) / (1024**3):.2f} GiB, 带本地盘水位背压)...")
+        emit_telemetry(phase=f"FUSE 直写云盘 {dst.name}", drive_io_state="writing_fuse", drive_io_detail=f"FUSE 顺序直写 {dst.name}")
         _wrote_via_fuse = True
-        written = existing
-        since_check = 0
-        start_t = time.time()
-        last_report = start_t
-        buf_size = 8 * 1024 * 1024
+        written, since_check = existing, 0
+        start_t = last_report = time.time()
 
         with dst.open(mode) as fh:
             while True:
-                chunk = resp.read(buf_size)
+                chunk = resp.read(8 * 1024 * 1024)
                 if not chunk:
                     break
                 fh.write(chunk)
@@ -1625,12 +1464,7 @@ def _download_hf_fuse_direct(repo: str, filename: str, dst: Path, optional: bool
                     since_check = 0
                 now = time.time()
                 if now - last_report >= 4.0:
-                    mb_s = ((written - existing) / (1024 ** 2)) / max(now - start_t, 0.1)
-                    if total and total > 0:
-                        pct = min(100.0, (written / total) * 100.0)
-                        msg = f"FUSE {dst.name}: {pct:.1f}% ({written/(1024**3):.2f}/{total/(1024**3):.2f} GiB, {mb_s:.1f} MB/s)"
-                    else:
-                        msg = f"FUSE {dst.name}: {written/(1024**3):.2f} GiB ({mb_s:.1f} MB/s)"
+                    msg = f"FUSE {_format_transfer_progress(dst.name, written, total, written - existing, start_t)}"
                     log(f"[DRIVE-FUSE] {msg}")
                     emit_telemetry(drive_io_state="writing_fuse", drive_io_detail=msg)
                     refresh_disk_metrics()
@@ -1654,8 +1488,6 @@ def _download_hf_fuse_direct(repo: str, filename: str, dst: Path, optional: bool
 
 def download_hf_file(repo: str, filename: str, dst: Path, optional: bool = False) -> Optional[Path]:
     """Download a file from Hugging Face directly to its target storage (local NVMe or Google Drive)."""
-    # Route Drive-bound targets through Direct-to-Drive channels BEFORE creating FUSE parent dirs
-    # (prevents duplicate same-named folders on Google Drive when Drive API creates folders concurrently).
     if _is_on_drive_mount(dst):
         if DRIVE_WRITE_MODE == "fuse":
             return _download_hf_fuse_direct(repo, filename, dst, optional=optional)
@@ -1671,9 +1503,7 @@ def download_hf_file(repo: str, filename: str, dst: Path, optional: bool = False
         return _download_hf_fuse_direct(repo, filename, dst, optional=optional)
 
     dst.parent.mkdir(parents=True, exist_ok=True)
-
-    # Local NVMe fast path: skip if already present, else multi-threaded Range download
-    if dst.exists() and not dst.is_symlink() and dst.stat().st_size > 0:
+    if _safe_exists(dst) and not dst.is_symlink() and dst.stat().st_size > 0:
         log(f"[HF] 命中本地 NVMe 文件，跳过下载: {dst.name} ({dst.stat().st_size / (1024**3):.2f} GiB)")
         return dst
 
@@ -1686,41 +1516,32 @@ def download_hf_file(repo: str, filename: str, dst: Path, optional: bool = False
         if supports_range and total is not None and total >= MULTIPART_MIN_BYTES:
             return _download_hf_local_multipart(final_url, dst, total, HF_DOWNLOAD_CONCURRENCY)
         return _download_hf_local_single(final_url, dst, optional=optional)
-
     return _download_hf_local_single(url, dst, optional=optional)
 
 
 def discover_hf_repo_files(repo: str) -> List[str]:
-    url = f"{HF_BASE_URL}/api/models/{repo}"
-    req = urllib.request.Request(url, headers=_hf_headers())
+    req = urllib.request.Request(f"{HF_BASE_URL}/api/models/{repo}", headers=_hf_headers())
     with urllib.request.urlopen(req, timeout=30) as resp:
         data = json.loads(resp.read().decode("utf-8", errors="replace"))
-    siblings = data.get("siblings") or []
-    return [str(s["rfilename"]) for s in siblings if isinstance(s, dict) and s.get("rfilename")]
+    return [str(s["rfilename"]) for s in (data.get("siblings") or []) if isinstance(s, dict) and s.get("rfilename")]
 
 
 def ensure_hf_subdir_files(repo: str, subdir: str, target_dir: Path) -> int:
     """Download all valid model/config files under `subdir/` of `repo` directly into `target_dir`."""
     target_dir.mkdir(parents=True, exist_ok=True)
     prefix = subdir.strip("/") + "/"
-    files = discover_hf_repo_files(repo)
     matched = [
         f
-        for f in sorted(files)
-        if f.startswith(prefix)
-        and not Path(f).name.startswith(".")
-        and Path(f).suffix.lower() in SHARD_SUFFIXES
+        for f in sorted(discover_hf_repo_files(repo))
+        if f.startswith(prefix) and not Path(f).name.startswith(".") and Path(f).suffix.lower() in SHARD_SUFFIXES
     ]
     if not matched:
         log(f"[HF][WARN] 仓库 {repo} 子目录 '{subdir}' 未发现可识别权重分片，将交由引擎自行下载。")
         return 0
     log(f"[HF] 在 {repo}/{subdir} 发现 {len(matched)} 个文件，直接下载至目标目录 ({target_dir})...")
-    done_cnt = 0
-    for rf in matched:
-        rel_sub = rf[len(prefix) :]
-        if download_hf_file(repo, rf, target_dir / rel_sub, optional=False) is not None:
-            done_cnt += 1
-    return done_cnt
+    return sum(
+        1 for rf in matched if download_hf_file(repo, rf, target_dir / rf[len(prefix) :], optional=False) is not None
+    )
 
 
 def ensure_hf_model_files(repo: str, model_file: str, extra_files: List[str], target_dir: Path) -> Path:
@@ -1731,58 +1552,39 @@ def ensure_hf_model_files(repo: str, model_file: str, extra_files: List[str], ta
     if model_file:
         primary_path = download_hf_file(repo, model_file, target_dir / Path(model_file).name, optional=False)
         for ef in extra_files:
-            if NO_VISION and "vision" in ef.lower():
-                continue
-            download_hf_file(repo, ef, target_dir / Path(ef).name, optional=True)
+            if not (NO_VISION and "vision" in ef.lower()):
+                download_hf_file(repo, ef, target_dir / Path(ef).name, optional=True)
         assert primary_path is not None
         return primary_path
 
-    # No explicit filename: inspect HF repo siblings and download the best matching artifact set.
     files = discover_hf_repo_files(repo)
-    strata_files = [
-        f for f in files if f.lower().endswith(".strata") and "vision" not in f.lower() and "engram" not in f.lower()
-    ]
-    gguf_files = [
-        f
-        for f in files
-        if f.lower().endswith(".gguf")
-        and not re.match(r"^(?:.*/)?(?:mmproj|dspark|imatrix|mtp[-_])", f, re.I)
-    ]
-
+    strata_files = [f for f in files if f.lower().endswith(".strata") and "vision" not in f.lower() and "engram" not in f.lower()]
     if strata_files:
-        chosen = sorted(strata_files)[0]
-        primary_path = download_hf_file(repo, chosen, target_dir / Path(chosen).name, optional=False)
+        primary_path = download_hf_file(repo, sorted(strata_files)[0], target_dir / Path(sorted(strata_files)[0]).name, optional=False)
         for aux in files:
             low = aux.lower()
-            if (not NO_VISION and "vision" in low and low.endswith(".strata")) or Path(aux).name in (
-                "tokenizer.json",
-                "chat_template.jinja",
-            ):
+            if (not NO_VISION and "vision" in low and low.endswith(".strata")) or Path(aux).name in ("tokenizer.json", "chat_template.jinja"):
                 download_hf_file(repo, aux, target_dir / Path(aux).name, optional=True)
         assert primary_path is not None
         return primary_path
 
+    gguf_files = [
+        f for f in sorted(files) if f.lower().endswith(".gguf") and not re.match(r"^(?:.*/)?(?:mmproj|dspark|imatrix|mtp[-_])", f, re.I)
+    ]
     if gguf_files:
-        first_shard = next((f for f in sorted(gguf_files) if "-00001-of-" in f.lower()), None)
+        first_shard = next((f for f in gguf_files if "-00001-of-" in f.lower()), None)
         if first_shard:
             stem = first_shard.split("-00001-of-")[0]
-            shard_set = [f for f in sorted(gguf_files) if f.startswith(stem + "-")]
-            for sf in shard_set:
+            for sf in [f for f in gguf_files if f.startswith(stem + "-")]:
                 p = download_hf_file(repo, sf, target_dir / Path(sf).name, optional=False)
                 if sf == first_shard:
                     primary_path = p
         else:
-            chosen = sorted(gguf_files)[0]
-            primary_path = download_hf_file(repo, chosen, target_dir / Path(chosen).name, optional=False)
+            primary_path = download_hf_file(repo, gguf_files[0], target_dir / Path(gguf_files[0]).name, optional=False)
         assert primary_path is not None
         return primary_path
 
-    # Fallback: safetensors directory
-    st_files = [
-        f
-        for f in files
-        if f.lower().endswith((".safetensors", ".json", ".jinja")) and not f.startswith(".")
-    ]
+    st_files = [f for f in files if f.lower().endswith((".safetensors", ".json", ".jinja")) and not f.startswith(".")]
     if not st_files:
         raise RuntimeError(f"仓库 {repo} 中未找到可识别的 .strata / .gguf / .safetensors 模型文件")
     for sf in st_files:
@@ -1790,38 +1592,127 @@ def ensure_hf_model_files(repo: str, model_file: str, extra_files: List[str], ta
     return target_dir
 
 
-def prepare_storage_and_deps() -> Tuple[Path, bool]:
-    gpu_info = "未检测到 NVIDIA GPU"
-    driver_ver = ""
-    vram_gb = 0.0
+# ==============================================================================
+# Hardware Inspection, Storage Topology, Tunnel & Health Poller
+# ==============================================================================
+
+
+def _probe_hardware_info() -> Tuple[str, str, float, float]:
+    gpu_info, driver_ver, vram_gb = "未检测到 NVIDIA GPU", "", 0.0
     try:
         raw_gpu = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader,nounits"],
             text=True,
         ).strip()
-        lines = [ln.strip() for ln in raw_gpu.splitlines() if ln.strip()]
         pretty = []
-        for ln in lines:
+        for ln in (ln.strip() for ln in raw_gpu.splitlines() if ln.strip()):
             parts = [p.strip() for p in ln.split(",")]
             if len(parts) >= 3:
                 mib = float(parts[1])
                 vram_gb += mib / 1024.0
-                if not driver_ver:
-                    driver_ver = parts[2]
-                pretty.append(f"{parts[0]} ({mib/1024.0:.1f} GiB, drv {parts[2]})")
+                driver_ver = driver_ver or parts[2]
+                pretty.append(f"{parts[0]} ({mib / 1024.0:.1f} GiB, drv {parts[2]})")
             else:
                 pretty.append(ln)
-        gpu_info = " | ".join(pretty)
+        if pretty:
+            gpu_info = " | ".join(pretty)
     except Exception:
         pass
 
     mem_gb = 0.0
-    if Path("/proc/meminfo").exists():
+    if _safe_exists(Path("/proc/meminfo")):
         for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace").splitlines():
             if line.startswith("MemTotal:"):
                 mem_gb = round(int(line.split()[1]) / (1024 * 1024), 1)
                 break
+    return gpu_info, driver_ver, vram_gb, mem_gb
 
+
+def _configure_storage_topology() -> Path:
+    drive_available = _safe_exists(DRIVE_MOUNT_ROOT)
+    drive_root = Path(DRIVE_CACHE_DIR)
+    if drive_available:
+        cleanup_temp_files(drive_root)
+
+    is_ds4 = bool(MODEL_SPEC.get("has_engram")) or MODEL_PRESET in (
+        "ds4-abliterated-128g", "ds4-abliterated-256g", "deepseek-maya-xs", "deepseek-maya-s"
+    )
+    is_ds4_ablit = MODEL_PRESET in ("ds4-abliterated-128g", "ds4-abliterated-256g")
+    model_rel_sub = MODEL_SUBDIRS.get(MODEL_PRESET, "")
+
+    if STORAGE_MODE == "drive_full":
+        if not drive_available:
+            log("[REMOTE][ERROR] 未检测到挂载的 Google Drive (/content/drive/MyDrive)，无法运行 drive_full 扩容模式。")
+            sys.exit(2)
+        drive_root.mkdir(parents=True, exist_ok=True)
+        emit_telemetry(drive_io_state="ready", drive_io_detail=f"全量云盘扩容直落模式 ({DRIVE_WRITE_MODE})")
+        log(f"[REMOTE] 存储拓扑: 全量云盘扩容 drive_full ({drive_root}，原地复用 / 缺失直接下载到云盘)")
+        return drive_root
+
+    if STORAGE_MODE == "nvme_engram":
+        if is_ds4 and not drive_available:
+            local_free_gb = shutil.disk_usage(WORK_DIR if _safe_exists(WORK_DIR) else Path("/")).free / (1024 ** 3)
+            if local_free_gb < 280.0:
+                log(
+                    f"[REMOTE][ERROR] nvme_engram 扩容模式依赖 Google Drive 存放主权重，但未检测到 {DRIVE_MOUNT_ROOT} "
+                    f"(且本地盘仅剩 {local_free_gb:.1f} GiB < 280 GiB)，已中止以防写爆磁盘。"
+                )
+                sys.exit(2)
+        models_dir = Path(CUSTOM_MODELS_DIR)
+        models_dir.mkdir(parents=True, exist_ok=True)
+        cleanup_temp_files(models_dir)
+        engram_nvme = models_dir / "Engram-Q6_K"
+        engram_nvme.mkdir(parents=True, exist_ok=True)
+        if is_ds4:
+            if is_ds4_ablit:
+                ensure_symlink(models_dir / "DeepSeek-V4.1-Flash-1017-abliterated-GGUF" / "Engram-Q6_K", engram_nvme)
+            if model_rel_sub and drive_available:
+                drive_weight_dir = drive_root / model_rel_sub
+                ensure_symlink(models_dir / model_rel_sub, drive_weight_dir)
+                existing_shards = list_valid_shards(drive_weight_dir)
+                if existing_shards:
+                    log(f"[DRIVE] 云盘已有 {len(existing_shards)} 个主权重文件 ({drive_weight_dir})，将原地复用并在启动时顺序载入显存+内存。")
+                else:
+                    log(f"[DRIVE] 云盘暂无主权重文件，缺失分片将直接下载至云盘目录 ({drive_weight_dir})。")
+        emit_telemetry(
+            drive_io_state="ready" if drive_available else "disabled",
+            drive_io_detail=f"反向跨盘扩容: 主权重直落云盘 ({DRIVE_WRITE_MODE}) / Engram 直落 NVMe",
+        )
+        log(f"[REMOTE] 存储拓扑: 反向跨盘扩容 nvme_engram (本地 NVMe={models_dir}, 主权重软链直落云盘)")
+        return models_dir
+
+    if STORAGE_MODE == "drive_engram":
+        if not drive_available:
+            log("[REMOTE][ERROR] 未检测到挂载的 Google Drive，无法运行 drive_engram 扩容模式。")
+            sys.exit(2)
+        models_dir = Path(CUSTOM_MODELS_DIR)
+        models_dir.mkdir(parents=True, exist_ok=True)
+        cleanup_temp_files(models_dir)
+        drive_engram = drive_root / "Engram-Q6_K"
+        ensure_symlink(models_dir / "Engram-Q6_K", drive_engram)
+        if is_ds4_ablit:
+            ensure_symlink(models_dir / "DeepSeek-V4.1-Flash-1017-abliterated-GGUF" / "Engram-Q6_K", drive_engram)
+        emit_telemetry(
+            drive_io_state="ready",
+            drive_io_detail=f"正向跨盘扩容: 外挂查表直落云盘 ({DRIVE_WRITE_MODE}) / 主权重直落 NVMe",
+        )
+        log(f"[REMOTE] 存储拓扑: 正向跨盘扩容 drive_engram (本地主权重={models_dir}, 外挂表软链云盘={drive_engram})")
+        return models_dir
+
+    models_dir = Path(CUSTOM_MODELS_DIR)
+    models_dir.mkdir(parents=True, exist_ok=True)
+    cleanup_temp_files(models_dir)
+    if is_ds4 and is_ds4_ablit:
+        engram_nvme = models_dir / "Engram-Q6_K"
+        engram_nvme.mkdir(parents=True, exist_ok=True)
+        ensure_symlink(models_dir / "DeepSeek-V4.1-Flash-1017-abliterated-GGUF" / "Engram-Q6_K", engram_nvme)
+    emit_telemetry(drive_io_state="disabled", drive_io_detail="纯本地高速 NVMe (未挂载云盘)")
+    log(f"[REMOTE] 存储拓扑: 纯本地高速盘 local_nvme ({models_dir}, {HF_DOWNLOAD_CONCURRENCY} 线程并发直连 HF)")
+    return models_dir
+
+
+def prepare_storage_and_deps() -> Tuple[Path, bool]:
+    gpu_info, driver_ver, vram_gb, mem_gb = _probe_hardware_info()
     ram_resident = decide_ram_residency(vram_gb, mem_gb)
     emit_telemetry(
         engine=ENGINE_TYPE,
@@ -1834,128 +1725,27 @@ def prepare_storage_and_deps() -> Tuple[Path, bool]:
     )
     refresh_disk_metrics()
     engine_name = "Strata" if ENGINE_TYPE == "strata" else "Project Maya"
-    log(
-        f"[REMOTE] 引擎={engine_name} | 预设={MODEL_PRESET} | GPU={gpu_info} | "
-        f"系统内存={mem_gb} GiB | 总内存池={vram_gb + mem_gb:.1f} GiB"
-    )
+    log(f"[REMOTE] 引擎={engine_name} | 预设={MODEL_PRESET} | GPU={gpu_info} | 系统内存={mem_gb} GiB | 总内存池={vram_gb + mem_gb:.1f} GiB")
 
-    drive_available = DRIVE_MOUNT_ROOT.exists()
-    drive_root = Path(DRIVE_CACHE_DIR)
-    if drive_available:
-        cleanup_temp_files(drive_root)
-
-    is_ds4 = bool(MODEL_SPEC.get("has_engram")) or MODEL_PRESET in (
-        "ds4-abliterated-128g",
-        "ds4-abliterated-256g",
-        "deepseek-maya-xs",
-        "deepseek-maya-s",
-    )
-    is_ds4_ablit = MODEL_PRESET in ("ds4-abliterated-128g", "ds4-abliterated-256g")
-    model_rel_sub = MODEL_SUBDIRS.get(MODEL_PRESET, "")
-
-    if STORAGE_MODE == "drive_full":
-        if not drive_available:
-            log("[REMOTE][ERROR] 未检测到挂载的 Google Drive (/content/drive/MyDrive)，无法运行 drive_full 扩容模式。")
-            sys.exit(2)
-        models_dir = drive_root
-        models_dir.mkdir(parents=True, exist_ok=True)
-        emit_telemetry(
-            drive_io_state="ready",
-            drive_io_detail=f"全量云盘扩容直落模式 ({DRIVE_WRITE_MODE})",
-        )
-        log(f"[REMOTE] 存储拓扑: 全量云盘扩容 drive_full ({models_dir}，原地复用 / 缺失直接下载到云盘)")
-
-    elif STORAGE_MODE == "nvme_engram":
-        if is_ds4 and not drive_available:
-            local_free_gb = shutil.disk_usage(WORK_DIR if WORK_DIR.exists() else Path("/")).free / (1024 ** 3)
-            if local_free_gb < 280.0:
-                log(
-                    f"[REMOTE][ERROR] nvme_engram 扩容模式依赖 Google Drive 存放主权重，但未检测到 {DRIVE_MOUNT_ROOT} "
-                    f"(且本地盘仅剩 {local_free_gb:.1f} GiB < 280 GiB)，已中止以防写爆磁盘。"
-                )
-                sys.exit(2)
-        models_dir = Path(CUSTOM_MODELS_DIR)
-        models_dir.mkdir(parents=True, exist_ok=True)
-        cleanup_temp_files(models_dir)
-
-        engram_nvme = models_dir / "Engram-Q6_K"
-        engram_nvme.mkdir(parents=True, exist_ok=True)
-        if is_ds4:
-            if is_ds4_ablit:
-                ablit_parent = models_dir / "DeepSeek-V4.1-Flash-1017-abliterated-GGUF"
-                ablit_parent.mkdir(parents=True, exist_ok=True)
-                ensure_symlink(ablit_parent / "Engram-Q6_K", engram_nvme)
-
-            if model_rel_sub and drive_available:
-                drive_weight_dir = drive_root / model_rel_sub
-                local_weight_link = models_dir / model_rel_sub
-                ensure_symlink(local_weight_link, drive_weight_dir)
-                existing_shards = list_valid_shards(drive_weight_dir)
-                if existing_shards:
-                    log(
-                        f"[DRIVE] 云盘已有 {len(existing_shards)} 个主权重文件 ({drive_weight_dir})，"
-                        "将原地复用并在启动时顺序载入显存+内存。"
-                    )
-                else:
-                    log(f"[DRIVE] 云盘暂无主权重文件，缺失分片将直接下载至云盘目录 ({drive_weight_dir})。")
-        emit_telemetry(
-            drive_io_state="ready" if drive_available else "disabled",
-            drive_io_detail=f"反向跨盘扩容: 主权重直落云盘 ({DRIVE_WRITE_MODE}) / Engram 直落 NVMe",
-        )
-        log(f"[REMOTE] 存储拓扑: 反向跨盘扩容 nvme_engram (本地 NVMe={models_dir}, 主权重软链直落云盘)")
-
-    elif STORAGE_MODE == "drive_engram":
-        if not drive_available:
-            log("[REMOTE][ERROR] 未检测到挂载的 Google Drive，无法运行 drive_engram 扩容模式。")
-            sys.exit(2)
-        models_dir = Path(CUSTOM_MODELS_DIR)
-        models_dir.mkdir(parents=True, exist_ok=True)
-        cleanup_temp_files(models_dir)
-
-        drive_engram = drive_root / "Engram-Q6_K"
-        ensure_symlink(models_dir / "Engram-Q6_K", drive_engram)
-        if is_ds4_ablit:
-            ensure_symlink(
-                models_dir / "DeepSeek-V4.1-Flash-1017-abliterated-GGUF" / "Engram-Q6_K",
-                drive_engram,
-            )
-        emit_telemetry(
-            drive_io_state="ready",
-            drive_io_detail=f"正向跨盘扩容: 外挂查表直落云盘 ({DRIVE_WRITE_MODE}) / 主权重直落 NVMe",
-        )
-        log(f"[REMOTE] 存储拓扑: 正向跨盘扩容 drive_engram (本地主权重={models_dir}, 外挂表软链云盘={drive_engram})")
-
-    else:
-        models_dir = Path(CUSTOM_MODELS_DIR)
-        models_dir.mkdir(parents=True, exist_ok=True)
-        cleanup_temp_files(models_dir)
-        if is_ds4 and is_ds4_ablit:
-            engram_nvme = models_dir / "Engram-Q6_K"
-            engram_nvme.mkdir(parents=True, exist_ok=True)
-            ensure_symlink(
-                models_dir / "DeepSeek-V4.1-Flash-1017-abliterated-GGUF" / "Engram-Q6_K",
-                engram_nvme,
-            )
-        emit_telemetry(
-            drive_io_state="disabled",
-            drive_io_detail="纯本地高速 NVMe (未挂载云盘)",
-        )
-        log(f"[REMOTE] 存储拓扑: 纯本地高速盘 local_nvme ({models_dir}, {HF_DOWNLOAD_CONCURRENCY} 线程并发直连 HF)")
-
+    models_dir = _configure_storage_topology()
     emit_telemetry(models_dir=str(models_dir))
     refresh_disk_metrics()
 
-    if shutil.which("systemctl"):
-        subprocess.run(
-            ["systemctl", "stop", "systemd-oomd"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+    if os.environ.get("MAYA_SKIP_APT") != "1" and getattr(os, "geteuid", lambda: 1)() == 0 and shutil.which("systemctl"):
+        try:
+            subprocess.run(
+                ["systemctl", "stop", "systemd-oomd"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+        except Exception:
+            pass
 
     if os.environ.get("MAYA_SKIP_APT") != "1":
-        need_build_tools = ENGINE_TYPE == "maya" or choose_strata_install_mode(driver_ver, STRATA_BUILD_FALLBACK) == "source"
         checks = [("curl", "curl"), ("git", "git")]
-        if need_build_tools:
+        if ENGINE_TYPE == "maya" or choose_strata_install_mode(driver_ver, STRATA_BUILD_FALLBACK) == "source":
             checks.extend([("cmake", "cmake"), ("g++", "build-essential")])
         missing = [pkg for binary, pkg in checks if not shutil.which(binary)]
         if missing:
@@ -1988,17 +1778,11 @@ def _select_free_remote_port(preferred_port: int, host: str = "127.0.0.1") -> in
 
 def _stop_leftover_strata_if_present() -> None:
     strata_bin = WORK_DIR / "strata-bin" / "strata"
-    if not strata_bin.is_file():
-        return
-    try:
-        subprocess.run(
-            [str(strata_bin), "launch", "--stop"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=10,
-        )
-    except Exception:
-        pass
+    if strata_bin.is_file():
+        try:
+            subprocess.run([str(strata_bin), "launch", "--stop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        except Exception:
+            pass
 
 
 def start_tunnel() -> None:
@@ -2010,22 +1794,18 @@ def start_tunnel() -> None:
         return
 
     cf_bin = Path("/usr/local/bin/cloudflared")
-    if not cf_bin.exists():
+    if not _safe_exists(cf_bin):
         emit_telemetry(phase="下载 cloudflared 客户端")
         log("[REMOTE] 正在下载官方 cloudflared 客户端...")
         tmp_cf = cf_bin.with_name(cf_bin.name + ".downloading.tmp")
         try:
             urllib.request.urlretrieve(
-                "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
-                tmp_cf,
+                "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64", tmp_cf
             )
             tmp_cf.chmod(0o755)
             os.replace(tmp_cf, cf_bin)
         except Exception:
-            try:
-                tmp_cf.unlink(missing_ok=True)
-            except OSError:
-                pass
+            _safe_unlink(tmp_cf)
             raise
 
     if TUNNEL_MODE == "cf_named":
@@ -2035,19 +1815,10 @@ def start_tunnel() -> None:
         log("[REMOTE] 正在启动 Cloudflare Named Tunnel...")
         p = subprocess.Popen(
             [str(cf_bin), "tunnel", "--no-autoupdate", "run", "--token", CF_TUNNEL_TOKEN],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            start_new_session=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
         )
         procs.append(p)
-
-        def drain_cf_named() -> None:
-            assert p.stdout is not None
-            for _line in p.stdout:
-                pass
-
-        threading.Thread(target=drain_cf_named, daemon=True).start()
+        threading.Thread(target=lambda: p.stdout and [None for _ in p.stdout], daemon=True).start()
         pub = CF_PUBLIC_HOSTNAME.strip() or "https://<Cloudflare-Zero-Trust-绑定域名>"
         if not pub.startswith("http"):
             pub = f"https://{pub}"
@@ -2058,10 +1829,7 @@ def start_tunnel() -> None:
     log(f"[REMOTE] 正在启动 Cloudflare Quick Tunnel -> http://127.0.0.1:{REMOTE_PORT} ...")
     p = subprocess.Popen(
         [str(cf_bin), "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{REMOTE_PORT}"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        start_new_session=True,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
     )
     procs.append(p)
     pattern = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
@@ -2072,9 +1840,8 @@ def start_tunnel() -> None:
         for line in p.stdout:
             m = pattern.search(line)
             if m and not ready.is_set():
-                url = m.group(0)
-                emit_telemetry(public_url=url)
-                log(f"\n[REMOTE] >>> Cloudflare 公网 HTTPS 地址已生成: {url} <<<\n")
+                emit_telemetry(public_url=m.group(0))
+                log(f"\n[REMOTE] >>> Cloudflare 公网 HTTPS 地址已生成: {m.group(0)} <<<\n")
                 ready.set()
 
     threading.Thread(target=watch_cf, daemon=True).start()
@@ -2092,8 +1859,6 @@ def health_poller(maya_dir: Path, ram_resident: bool) -> None:
             break
         refresh_disk_metrics()
         req = urllib.request.Request(url, headers={"Authorization": f"Bearer {MAYA_API_KEY}"})
-        ok = False
-        state = "unreachable"
         try:
             with urllib.request.urlopen(req, timeout=3) as resp:
                 ok, state = check_health_response(resp.status, resp.read(65536))
@@ -2125,7 +1890,6 @@ def _stream_subprocess(cmd: List[str], cwd: Optional[Path], env: Dict[str, str])
         start_new_session=True,
     )
     procs.append(p)
-
     global _main_loop_active
     _main_loop_active = True
 
@@ -2136,7 +1900,6 @@ def _stream_subprocess(cmd: List[str], cwd: Optional[Path], env: Dict[str, str])
         output_queue.put(None)
 
     threading.Thread(target=forward, daemon=True).start()
-
     while True:
         try:
             item = output_queue.get(timeout=1.0)
@@ -2150,14 +1913,7 @@ def _stream_subprocess(cmd: List[str], cwd: Optional[Path], env: Dict[str, str])
         sys.stdout.flush()
 
     _main_loop_active = False
-    while not output_queue.empty():
-        try:
-            item = output_queue.get_nowait()
-            if item is not None:
-                sys.stdout.write(item)
-                sys.stdout.flush()
-        except queue.Empty:
-            break
+    _drain_output_queue()
     return p.wait()
 
 
@@ -2167,9 +1923,7 @@ def _stream_subprocess(cmd: List[str], cwd: Optional[Path], env: Dict[str, str])
 
 
 def _ensure_apt_packages(packages: List[str]) -> None:
-    if os.environ.get("MAYA_SKIP_APT") == "1" or not packages:
-        return
-    if not shutil.which("apt-get"):
+    if os.environ.get("MAYA_SKIP_APT") == "1" or not packages or not shutil.which("apt-get"):
         return
     run_checked(["apt-get", "update", "-qq"])
     run_checked(["apt-get", "install", "-y", "-qq"] + packages)
@@ -2181,13 +1935,14 @@ def _is_venv_capable_python(py_bin: str) -> bool:
             [py_bin, "-c", "import sys, venv, ensurepip; sys.exit(0 if sys.version_info >= (3, 10) else 1)"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            timeout=10,
         )
         return res.returncode == 0
-    except OSError:
+    except Exception:
         return False
 
 
-def _find_venv_capable_python() -> Optional[str]:
+def _iter_venv_candidate_pythons() -> List[str]:
     candidates: List[str] = []
     for raw in (
         "/usr/bin/python3",
@@ -2198,139 +1953,119 @@ def _find_venv_capable_python() -> Optional[str]:
         shutil.which("python3"),
         sys.executable,
     ):
-        if not raw:
-            continue
-        cand = str(raw)
-        if cand not in candidates:
-            candidates.append(cand)
-    for cand in candidates:
-        if Path(cand).exists() and _is_venv_capable_python(cand):
-            return cand
-    return None
+        if raw and str(raw) not in candidates and _safe_exists(Path(str(raw))):
+            candidates.append(str(raw))
+    return [c for c in candidates if _is_venv_capable_python(c)]
+
+
+def _venv_has_pip(venv_dir: Path) -> bool:
+    venv_py = venv_dir / "bin" / "python"
+    if not _safe_exists(venv_py):
+        return False
+    try:
+        return (
+            subprocess.run(
+                [str(venv_py), "-m", "pip", "--version"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+            ).returncode
+            == 0
+        )
+    except Exception:
+        return False
+
+
+def _try_create_venv_with_candidates(venv_dir: Path, candidates: List[str]) -> bool:
+    for py_bin in candidates:
+        shutil.rmtree(venv_dir, ignore_errors=True)
+        log(f"[REMOTE] 初始化 Strata 源码 Python 虚拟环境: {py_bin} -> {venv_dir}")
+        try:
+            run_checked([py_bin, "-m", "venv", str(venv_dir)])
+            if _venv_has_pip(venv_dir):
+                return True
+        except Exception as exc:
+            log(f"[REMOTE][WARN] {py_bin} 创建 venv 失败 ({exc})，尝试下一个候选 Python...")
+        shutil.rmtree(venv_dir, ignore_errors=True)
+    return False
 
 
 def _ensure_strata_source_env(strata_src: Path) -> Path:
-    """Prepare build tools & a working Python venv for Strata/setup.sh.
-
-    Colab places Python 3.13 at `/usr/local/bin/python3` without `ensurepip`,
-    causing Strata's `setup.sh` (`PY=python3; ok_py $PY`) to fail even after
-    installing `python3-venv` for `/usr/bin/python3` (3.12). Pre-creating
-    `terminal/.venv` (or `.venv`) with a verified venv+pip interpreter lets
-    `setup.sh` jump straight to `exec .venv/bin/python setup.py`.
-    """
-    missing_tools = [
-        pkg for binary, pkg in [("cmake", "cmake"), ("g++", "build-essential")]
-        if not shutil.which(binary)
-    ]
+    """Prepare build tools & a working Python venv+pip for Strata/setup.sh."""
+    missing_tools = [pkg for binary, pkg in [("cmake", "cmake"), ("g++", "build-essential")] if not shutil.which(binary)]
     if missing_tools:
         emit_telemetry(phase="安装 Strata 源码编译依赖")
         _ensure_apt_packages(missing_tools)
 
     venv_root = (strata_src / "terminal") if (strata_src / "terminal" / "setup.py").is_file() else strata_src
     venv_dir = venv_root / ".venv"
-    venv_py = venv_dir / "bin" / "python"
-    if venv_py.exists():
-        pip_ok = subprocess.run(
-            [str(venv_py), "-m", "pip", "--version"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        ).returncode == 0
-        if pip_ok:
-            return venv_dir
-        shutil.rmtree(venv_dir, ignore_errors=True)
+    if _venv_has_pip(venv_dir):
+        return venv_dir
+    shutil.rmtree(venv_dir, ignore_errors=True)
 
-    py_bin = _find_venv_capable_python()
-    if not py_bin and os.environ.get("MAYA_SKIP_APT") != "1":
+    if _try_create_venv_with_candidates(venv_dir, _iter_venv_candidate_pythons()):
+        return venv_dir
+
+    if os.environ.get("MAYA_SKIP_APT") != "1":
         emit_telemetry(phase="安装 Python venv 依赖")
         _ensure_apt_packages(["python3", "python3-venv", "python3-pip"])
-        py_bin = _find_venv_capable_python()
+        if _try_create_venv_with_candidates(venv_dir, _iter_venv_candidate_pythons()):
+            return venv_dir
 
-    if py_bin:
-        log(f"[REMOTE] 初始化 Strata 源码 Python 虚拟环境: {py_bin} -> {venv_dir}")
-        run_checked([py_bin, "-m", "venv", str(venv_dir)])
-    else:
-        uv_bin = shutil.which("uv")
-        if uv_bin:
-            log(f"[REMOTE] 使用 uv 初始化 Strata 源码 Python 虚拟环境: {venv_dir}")
-            run_checked([uv_bin, "venv", "--managed-python", "--seed", "--python", "3.12", str(venv_dir)])
+    uv_bin = shutil.which("uv")
+    if uv_bin:
+        log(f"[REMOTE] 使用 uv 初始化 Strata 源码 Python 虚拟环境: {venv_dir}")
+        run_checked([uv_bin, "venv", "--managed-python", "--seed", "--python", "3.12", str(venv_dir)])
     return venv_dir
 
 
-def build_strata_launch_cmd(
-    strata_bin: str,
-    strata_spec: Dict[str, Any],
-    data_dir: Path,
-    model_path: Optional[Path] = None,
-) -> List[str]:
-    family = str(strata_spec.get("family") or "inkling-2-mini")
-    model_tag = str(strata_spec.get("model") or "SQ-10")
-    cmd = [
-        strata_bin,
-        "launch",
-        "--family",
-        family,
-        "--model",
-        model_tag,
-        "--data-dir",
-        str(data_dir),
-        "--context",
-        str(MAYA_CONTEXT),
-        "--vision",
-        "off" if NO_VISION else "on",
-        "--access",
-        "local",
-        "--port",
-        str(REMOTE_PORT),
-        "--api-key",
-        MAYA_API_KEY,
-        "--yes",
-        "--restart",
-        "--no-tui",
-    ]
-    if model_path is not None:
-        cmd.extend(["--model-path", str(model_path)])
-    draft_cfg = MAYA_DRAFTING.strip().lower()
-    if draft_cfg == "off":
-        cmd.extend(["--drafting", "off"])
-    elif draft_cfg in ("auto", "mtp", "dflash2"):
-        cmd.extend(["--drafting", draft_cfg])
-    elif draft_cfg in ("on", "measure"):
-        cmd.extend(["--drafting", "auto"])
+def _append_strata_common_tuning(cmd: List[str]) -> None:
     if STRATA_KV_FORMAT and STRATA_KV_FORMAT != "auto":
         cmd.extend(["--kv", STRATA_KV_FORMAT])
     if STRATA_PARALLEL.isdigit() and int(STRATA_PARALLEL) > 1:
         cmd.extend(["--parallel", STRATA_PARALLEL])
+
+
+def build_strata_launch_cmd(
+    strata_bin: str, strata_spec: Dict[str, Any], data_dir: Path, model_path: Optional[Path] = None
+) -> List[str]:
+    cmd = [
+        strata_bin, "launch",
+        "--family", str(strata_spec.get("family") or "inkling-2-mini"),
+        "--model", str(strata_spec.get("model") or "SQ-10"),
+        "--data-dir", str(data_dir),
+        "--context", str(MAYA_CONTEXT),
+        "--vision", "off" if NO_VISION else "on",
+        "--access", "local",
+        "--port", str(REMOTE_PORT),
+        "--api-key", MAYA_API_KEY,
+        "--yes", "--restart", "--no-tui",
+    ]
+    if model_path is not None:
+        cmd.extend(["--model-path", str(model_path)])
+    draft_cfg = MAYA_DRAFTING.strip().lower()
+    if draft_cfg in ("off", "auto", "mtp", "dflash2"):
+        cmd.extend(["--drafting", draft_cfg])
+    elif draft_cfg in ("on", "measure"):
+        cmd.extend(["--drafting", "auto"])
+    _append_strata_common_tuning(cmd)
     return cmd
 
 
 def build_strata_source_setup_cmd(
-    setup_script: Path,
-    strata_spec: Dict[str, Any],
-    data_dir: Path,
-    model_path: Optional[Path] = None,
+    setup_script: Path, strata_spec: Dict[str, Any], data_dir: Path, model_path: Optional[Path] = None
 ) -> List[str]:
     family = str(strata_spec.get("family") or "inkling-2-mini")
-    model_tag = str(strata_spec.get("model") or "SQ-10")
     cmd = [
-        str(setup_script),
-        "--build",
-        "--yes",
-        "--family",
-        family,
-        "--model",
-        model_tag,
-        "--data-dir",
-        str(data_dir),
-        "--context",
-        str(MAYA_CONTEXT),
-        "--vision",
-        "no" if NO_VISION else "yes",
-        "--host",
-        "127.0.0.1",
-        "--port",
-        str(REMOTE_PORT),
-        "--api-key",
-        MAYA_API_KEY,
+        str(setup_script), "--build", "--yes",
+        "--family", family,
+        "--model", str(strata_spec.get("model") or "SQ-10"),
+        "--data-dir", str(data_dir),
+        "--context", str(MAYA_CONTEXT),
+        "--vision", "no" if NO_VISION else "yes",
+        "--host", "127.0.0.1",
+        "--port", str(REMOTE_PORT),
+        "--api-key", MAYA_API_KEY,
     ]
     if model_path is not None:
         cmd.extend(["--gguf-dir", str(model_path)])
@@ -2338,10 +2073,7 @@ def build_strata_source_setup_cmd(
         cmd.extend(["--drafter", "off"])
     elif MAYA_DRAFTING == "on" and family == "inkling-2-mini":
         cmd.extend(["--drafter", "dspark"])
-    if STRATA_KV_FORMAT and STRATA_KV_FORMAT != "auto":
-        cmd.extend(["--kv", STRATA_KV_FORMAT])
-    if STRATA_PARALLEL.isdigit() and int(STRATA_PARALLEL) > 1:
-        cmd.extend(["--parallel", STRATA_PARALLEL])
+    _append_strata_common_tuning(cmd)
     return cmd
 
 
@@ -2349,14 +2081,13 @@ def _find_latest_strata_log(search_roots: List[Path]) -> Optional[Path]:
     newest: Optional[Path] = None
     newest_mtime = -1.0
     for root in search_roots:
-        if not root.exists():
+        if not _safe_exists(root):
             continue
         for p in root.rglob("*.log"):
             try:
                 st = p.stat()
                 if st.st_mtime > newest_mtime:
-                    newest_mtime = st.st_mtime
-                    newest = p
+                    newest_mtime, newest = st.st_mtime, p
             except OSError:
                 pass
     return newest
@@ -2369,26 +2100,14 @@ def _tether_strata_background(strata_bin: str, env: Dict[str, str], log_roots: L
     log("[REMOTE] Strata 后台服务已拉起，进入前台日志保活循环 (保持 Colab 内核活跃)...")
 
     tailed_file: Optional[Path] = None
-    file_pos = 0
-    consecutive_down = 0
-    last_probe = 0.0
-    start_ts = time.time()
+    file_pos, consecutive_down, last_probe, start_ts = 0, 0, 0.0, time.time()
 
     try:
         while not _stop_event.is_set():
-            while not output_queue.empty():
-                try:
-                    item = output_queue.get_nowait()
-                    if item is not None:
-                        sys.stdout.write(item)
-                        sys.stdout.flush()
-                except queue.Empty:
-                    break
-
+            _drain_output_queue()
             cand_log = _find_latest_strata_log(log_roots)
             if cand_log and cand_log != tailed_file:
-                tailed_file = cand_log
-                file_pos = 0
+                tailed_file, file_pos = cand_log, 0
                 sys.stdout.write(f"[REMOTE] 挂载 Strata 实时日志: {tailed_file}\n")
                 sys.stdout.flush()
 
@@ -2412,10 +2131,8 @@ def _tether_strata_background(strata_bin: str, env: Dict[str, str], log_roots: L
             if now - last_probe >= 10.0:
                 last_probe = now
                 req = urllib.request.Request(
-                    f"http://127.0.0.1:{REMOTE_PORT}/health",
-                    headers={"Authorization": f"Bearer {MAYA_API_KEY}"},
+                    f"http://127.0.0.1:{REMOTE_PORT}/health", headers={"Authorization": f"Bearer {MAYA_API_KEY}"}
                 )
-                reachable = False
                 try:
                     with urllib.request.urlopen(req, timeout=3) as resp:
                         reachable = 200 <= resp.status < 500
@@ -2429,11 +2146,9 @@ def _tether_strata_background(strata_bin: str, env: Dict[str, str], log_roots: L
                         sys.stdout.write("[REMOTE][ERROR] Strata 服务端口连续 60 秒无响应，判定引擎已退出。\n")
                         sys.stdout.flush()
                         return 1
-
             time.sleep(1.0)
     finally:
         _main_loop_active = False
-
     return 0
 
 
@@ -2441,22 +2156,20 @@ def run_strata(models_dir: Path) -> int:
     global _active_strata_bin, _active_strata_env
 
     strata_spec = MODEL_SPEC.get("strata") if isinstance(MODEL_SPEC.get("strata"), dict) else {}
-    source_kind = str(strata_spec.get("source") or "catalog")
     strata_data_dir = models_dir / "strata-data"
     strata_data_dir.mkdir(parents=True, exist_ok=True)
 
     model_path: Optional[Path] = None
-    if source_kind in ("hf_files", "custom_hf"):
+    if str(strata_spec.get("source") or "catalog") in ("hf_files", "custom_hf"):
         hf_repo = str(strata_spec.get("hf_repo") or "").strip()
-        model_file = str(strata_spec.get("model_file") or "").strip()
-        extra_files = list(strata_spec.get("extra_files") or [])
         if not hf_repo:
             log("[REMOTE][ERROR] 当前为自定义 Strata HF 模式，但未配置 CUSTOM_HF_REPO！")
             return 2
-        rel_sub = MODEL_SUBDIRS.get(MODEL_PRESET, "Custom-Strata")
-        local_target = models_dir / rel_sub
+        local_target = models_dir / MODEL_SUBDIRS.get(MODEL_PRESET, "Custom-Strata")
         emit_telemetry(phase=f"拉取/校验 Hugging Face 权重 ({hf_repo})")
-        model_path = ensure_hf_model_files(hf_repo, model_file, extra_files, local_target)
+        model_path = ensure_hf_model_files(
+            hf_repo, str(strata_spec.get("model_file") or "").strip(), list(strata_spec.get("extra_files") or []), local_target
+        )
         log(f"[REMOTE] Strata 本地模型路径就绪: {model_path}")
 
     driver_ver = str(TELEMETRY.get("driver_version") or "")
@@ -2467,10 +2180,14 @@ def run_strata(models_dir: Path) -> int:
     )
 
     env = os.environ.copy()
-    env["STRATA_DATA_DIR"] = str(strata_data_dir)
-    env["STRATA_API_KEY"] = MAYA_API_KEY
-    env["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
-    env["HF_XET_HIGH_PERFORMANCE"] = "1"
+    env.update(
+        {
+            "STRATA_DATA_DIR": str(strata_data_dir),
+            "STRATA_API_KEY": MAYA_API_KEY,
+            "HF_HUB_ENABLE_HF_TRANSFER": "1",
+            "HF_XET_HIGH_PERFORMANCE": "1",
+        }
+    )
     if HF_TOKEN:
         env["HF_TOKEN"] = HF_TOKEN
 
@@ -2481,13 +2198,13 @@ def run_strata(models_dir: Path) -> int:
         env["STRATA_BIN_DIR"] = str(strata_bin_dir)
         env["PATH"] = f"{strata_bin_dir}:{env.get('PATH', '')}"
 
-        if not strata_bin.exists():
+        if not _safe_exists(strata_bin):
             emit_telemetry(phase="下载并安装 Strata 官方预编译终端")
             installer_path = WORK_DIR / "strata-install.sh"
             log(f"[REMOTE] 正在下载 Strata 官方安装脚本: {STRATA_INSTALL_URL}")
             urllib.request.urlretrieve(STRATA_INSTALL_URL, installer_path)
             rc = _stream_subprocess(["sh", str(installer_path)], cwd=WORK_DIR, env=env)
-            if rc != 0 or not strata_bin.exists():
+            if rc != 0 or not _safe_exists(strata_bin):
                 if STRATA_BUILD_FALLBACK == "auto":
                     log("[REMOTE][WARN] Strata 预编译安装失败，自动回退至源码编译模式...")
                     install_mode = "source"
@@ -2496,8 +2213,7 @@ def run_strata(models_dir: Path) -> int:
                     return rc or 1
 
         if install_mode == "prebuilt":
-            _active_strata_bin = str(strata_bin)
-            _active_strata_env = env
+            _active_strata_bin, _active_strata_env = str(strata_bin), env
             launch_cmd = build_strata_launch_cmd(str(strata_bin), strata_spec, strata_data_dir, model_path)
             emit_telemetry(phase="Strata 拉取预编译 CUDA 引擎并加载模型")
             log(f"[REMOTE] 执行 Strata 启动流水线: {' '.join(launch_cmd)}")
@@ -2505,27 +2221,20 @@ def run_strata(models_dir: Path) -> int:
             if rc != 0:
                 if STRATA_BUILD_FALLBACK == "auto":
                     log(f"[REMOTE][WARN] strata launch 预编译启动失败 (exit={rc})，尝试自动回退源码编译模式...")
-                    install_mode = "source"
-                    _active_strata_bin = None
+                    install_mode, _active_strata_bin = "source", None
                 else:
                     return rc
             else:
-                log_roots = [
-                    strata_data_dir,
-                    Path.home() / ".local" / "share" / "strata",
-                    Path.home() / ".config" / "strata",
-                ]
+                log_roots = [strata_data_dir, Path.home() / ".local" / "share" / "strata", Path.home() / ".config" / "strata"]
                 return _tether_strata_background(str(strata_bin), env, log_roots)
 
-    # Source-build path (older Colab NVIDIA driver < 575.51 or explicit source fallback)
     strata_src = WORK_DIR / "Strata"
-    if not (strata_src / ".git").exists():
+    if not _safe_exists(strata_src / ".git"):
         emit_telemetry(phase="克隆 Niko1221/Strata 源码仓库")
         run_checked(["git", "clone", "--depth", "1", STRATA_REPO_URL, str(strata_src)])
 
     _ensure_strata_source_env(strata_src)
-    setup_sh = strata_src / "setup.sh"
-    setup_cmd = build_strata_source_setup_cmd(setup_sh, strata_spec, strata_data_dir, model_path)
+    setup_cmd = build_strata_source_setup_cmd(strata_src / "setup.sh", strata_spec, strata_data_dir, model_path)
     emit_telemetry(phase="Strata 源码编译 CUDA 引擎并加载模型")
     log(f"[REMOTE] 执行 Strata 源码构建与启动: {' '.join(setup_cmd)}")
     return _stream_subprocess(setup_cmd, cwd=strata_src, env=env)
@@ -2536,62 +2245,47 @@ def run_strata(models_dir: Path) -> int:
 # ==============================================================================
 
 
+def _infer_maya_family(maya_spec: Dict[str, Any]) -> str:
+    family = str(maya_spec.get("family") or "")
+    if family:
+        return family
+    for prefixes, fam in (
+        (("ds4-", "deepseek-"), "ds4"),
+        (("glm-",), "glm"),
+        (("minimax-",), "mm3"),
+        (("hy4-",), "hy4"),
+    ):
+        if MODEL_PRESET.startswith(prefixes):
+            return fam
+    return "ik2" if "inkling" in MODEL_PRESET else ""
+
+
 def build_maya_cmd(
-    models_dir: Path,
-    ram_resident: bool,
-    custom_model_dir: Optional[Path] = None,
-    no_start: bool = False,
+    models_dir: Path, ram_resident: bool, custom_model_dir: Optional[Path] = None, no_start: bool = False
 ) -> List[str]:
     maya_spec = MODEL_SPEC.get("maya") if isinstance(MODEL_SPEC.get("maya"), dict) else {}
-    family = str(maya_spec.get("family") or "")
-    if not family:
-        if MODEL_PRESET.startswith(("ds4-", "deepseek-")):
-            family = "ds4"
-        elif MODEL_PRESET.startswith("glm-"):
-            family = "glm"
-        elif MODEL_PRESET.startswith("minimax-"):
-            family = "mm3"
-        elif MODEL_PRESET.startswith("hy4-"):
-            family = "hy4"
-        elif "inkling" in MODEL_PRESET:
-            family = "ik2"
+    family = _infer_maya_family(maya_spec)
 
     cmd = [
-        "./maya.sh",
-        "--setup",
-        "--yes",
-        "--plain",
-        "--download-model",
-        "--drafting",
-        MAYA_DRAFTING,
-        "--models-dir",
-        str(models_dir),
-        "--context",
-        str(MAYA_CONTEXT),
-        "--host",
-        "127.0.0.1",
-        "--port",
-        str(REMOTE_PORT),
-        "--api-key",
-        MAYA_API_KEY,
+        "./maya.sh", "--setup", "--yes", "--plain", "--download-model",
+        "--drafting", MAYA_DRAFTING,
+        "--models-dir", str(models_dir),
+        "--context", str(MAYA_CONTEXT),
+        "--host", "127.0.0.1",
+        "--port", str(REMOTE_PORT),
+        "--api-key", MAYA_API_KEY,
     ]
-
     if MAYA_ABLATION in ("on", "off"):
         cmd.extend(["--ablation", MAYA_ABLATION])
-
     if STRATA_KV_FORMAT and STRATA_KV_FORMAT != "auto":
         cmd.extend(["--kv", STRATA_KV_FORMAT])
 
-    if ram_resident:
-        if family == "ds4":
-            cmd.extend(["--env", "DS4_REQUIRE_ALL_RAM=1"])
-        elif family == "glm":
-            cmd.extend(["--env", "MAYA_GLM_RAM_RESIDENT=1"])
-    elif EXPERT_RAM_POLICY == "allow_disk":
-        if family == "ds4":
-            cmd.extend(["--env", "DS4_REQUIRE_ALL_RAM=0"])
-        elif family == "glm":
-            cmd.extend(["--env", "MAYA_GLM_RAM_RESIDENT=0"])
+    ram_env_key = {"ds4": "DS4_REQUIRE_ALL_RAM", "glm": "MAYA_GLM_RAM_RESIDENT"}.get(family)
+    if ram_env_key:
+        if ram_resident:
+            cmd.extend(["--env", f"{ram_env_key}=1"])
+        elif EXPERT_RAM_POLICY == "allow_disk":
+            cmd.extend(["--env", f"{ram_env_key}=0"])
 
     ds4_quant = str(maya_spec.get("ds4_quant") or "").strip()
     hy4_quant = str(maya_spec.get("hy4_quant") or "").strip()
@@ -2601,10 +2295,8 @@ def build_maya_cmd(
         cmd.extend(["--model", model_arg or "DeepSeek-V4.1-Flash-1017", "--ds4-quant", ds4_quant])
     elif hy4_quant:
         cmd.extend(["--model", model_arg or "Hy4-Flash", "--hy4-quant", hy4_quant])
-    elif MODEL_PRESET == "ds4-abliterated-128g":
-        cmd.extend(["--model", "DeepSeek-V4.1-Flash-1017", "--ds4-quant", "abliterated-128g"])
-    elif MODEL_PRESET == "ds4-abliterated-256g":
-        cmd.extend(["--model", "DeepSeek-V4.1-Flash-1017", "--ds4-quant", "abliterated-256g"])
+    elif MODEL_PRESET in ("ds4-abliterated-128g", "ds4-abliterated-256g"):
+        cmd.extend(["--model", "DeepSeek-V4.1-Flash-1017", "--ds4-quant", MODEL_PRESET[len("ds4-") :]])
     elif model_arg:
         cmd.extend(["--model", model_arg])
     elif not custom_model_dir:
@@ -2612,18 +2304,16 @@ def build_maya_cmd(
 
     if custom_model_dir is not None:
         cmd.extend(["--model-dir", str(custom_model_dir)])
-
     if NO_VISION:
         cmd.append("--no-vision")
     if no_start:
         cmd.append("--no-start")
-
     return cmd
 
 
 def run_maya(models_dir: Path, ram_resident: bool) -> int:
     maya_dir = WORK_DIR / "project-maya"
-    if not (maya_dir / ".git").exists():
+    if not _safe_exists(maya_dir / ".git"):
         emit_telemetry(phase="克隆 mw00/project-maya 仓库")
         run_checked(["git", "clone", "--depth", "1", MAYA_REPO_URL, str(maya_dir)])
 
@@ -2631,14 +2321,11 @@ def run_maya(models_dir: Path, ram_resident: bool) -> int:
     maya_spec = MODEL_SPEC.get("maya") if isinstance(MODEL_SPEC.get("maya"), dict) else {}
     hf_repo = str(maya_spec.get("hf_repo") or "").strip()
     if hf_repo:
-        rel_sub = MODEL_SUBDIRS.get(MODEL_PRESET, "Custom-Maya")
-        local_target = models_dir / rel_sub
+        local_target = models_dir / MODEL_SUBDIRS.get(MODEL_PRESET, "Custom-Maya")
         emit_telemetry(phase=f"直落下载自定义 Hugging Face 权重 ({hf_repo})")
         ensure_hf_model_files(hf_repo, str(maya_spec.get("model_file") or ""), [], local_target)
         custom_model_dir = local_target
     else:
-        # For built-in large presets whose main weights live on Google Drive (nvme_engram / drive_full),
-        # stream missing main weight shards directly to Drive FIRST while local NVMe is still empty!
         direct_cfg = maya_spec.get("drive_direct_hf")
         model_rel_sub = MODEL_SUBDIRS.get(MODEL_PRESET, "")
         if isinstance(direct_cfg, dict) and model_rel_sub:
@@ -2648,25 +2335,19 @@ def run_maya(models_dir: Path, ram_resident: bool) -> int:
                 d_sub = str(direct_cfg.get("hf_subdir") or "").strip()
                 if d_repo and d_sub:
                     emit_telemetry(phase=f"直落主权重至云盘 ({d_repo}/{d_sub})")
-                    log(
-                        f"[DRIVE] 检测到主权重归属 Google Drive ({weight_target})，"
-                        "优先直落主权重（避免与本地 Engram 争抢空间）..."
-                    )
+                    log(f"[DRIVE] 检测到主权重归属 Google Drive ({weight_target})，优先直落主权重（避免与本地 Engram 争抢空间）...")
                     ensure_hf_subdir_files(d_repo, d_sub, weight_target)
 
     patch_existing_maya_configs(maya_dir, ram_resident)
 
     env = os.environ.copy()
-    env["MAYA_UPDATE_CHECK"] = "0"
-    env["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
-    env["HF_XET_HIGH_PERFORMANCE"] = "1"
+    env.update({"MAYA_UPDATE_CHECK": "0", "HF_HUB_ENABLE_HF_TRANSFER": "1", "HF_XET_HIGH_PERFORMANCE": "1"})
     if not WEB_UI:
         env["MAYA_WEB_UI"] = "0"
     if HF_TOKEN:
         env["HF_TOKEN"] = HF_TOKEN
 
-    need_prestart_patch = MAYA_ABLATION == "on" and MAYA_ABLATE_DEFAULT == "on"
-    if need_prestart_patch:
+    if MAYA_ABLATION == "on" and MAYA_ABLATE_DEFAULT == "on":
         setup_cmd = build_maya_cmd(models_dir, ram_resident, custom_model_dir=custom_model_dir, no_start=True)
         emit_telemetry(phase="校验分片 / 编译引擎 / 注入全局去拒绝配置")
         log("[REMOTE] 执行 Project Maya 初始化 (--no-start 以便首次即激活 --ablate-default on)...")
@@ -2674,16 +2355,7 @@ def run_maya(models_dir: Path, ram_resident: bool) -> int:
         if rc != 0:
             return rc
         patch_existing_maya_configs(maya_dir, ram_resident)
-        serve_cmd = [
-            "./maya.sh",
-            "--plain",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(REMOTE_PORT),
-            "--api-key",
-            MAYA_API_KEY,
-        ]
+        serve_cmd = ["./maya.sh", "--plain", "--host", "127.0.0.1", "--port", str(REMOTE_PORT), "--api-key", MAYA_API_KEY]
         emit_telemetry(phase="启动 Project Maya 推理服务")
         return _stream_subprocess(serve_cmd, cwd=maya_dir, env=env)
 
@@ -2707,16 +2379,8 @@ def main() -> None:
                 log(f"[REMOTE][WARN] 远端端口 {REMOTE_PORT} 已被占用，自动切换至空闲端口 {picked}。")
                 REMOTE_PORT = picked
     start_tunnel()
-    maya_dir = WORK_DIR / "project-maya"
-    threading.Thread(
-        target=health_poller,
-        args=(maya_dir, ram_resident),
-        daemon=True,
-    ).start()
-    if ENGINE_TYPE == "strata":
-        rc = run_strata(models_dir)
-    else:
-        rc = run_maya(models_dir, ram_resident)
+    threading.Thread(target=health_poller, args=(WORK_DIR / "project-maya", ram_resident), daemon=True).start()
+    rc = run_strata(models_dir) if ENGINE_TYPE == "strata" else run_maya(models_dir, ram_resident)
     emit_telemetry(phase=f"进程已退出 (code={rc})", api_healthy=False)
     sys.exit(rc)
 

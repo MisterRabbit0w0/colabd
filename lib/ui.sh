@@ -4,16 +4,45 @@
 # Compatible with Bash 3.2+ (macOS and Linux)
 # ==============================================================================
 
+_colab_cli_version_line() {
+  local colab_bin=""
+  colab_bin="$(resolve_colab_bin 2>/dev/null || true)"
+  if [[ -n "$colab_bin" ]]; then
+    "$colab_bin" version 2>/dev/null | head -n 1 || echo "已安装"
+  else
+    echo "未安装"
+  fi
+}
+
+_apply_clearable_input() {
+  local var_name="$1"
+  local val="$2"
+  if [[ "$val" == "CLEAR" ]]; then
+    printf -v "$var_name" '%s' ""
+  elif [[ -n "$val" ]]; then
+    printf -v "$var_name" '%s' "$val"
+  fi
+}
+
+_switch_default_auth_mode() {
+  local target_mode="$1"
+  [[ "$COLAB_AUTH_MODE" == "$target_mode" ]] && return 0
+  if guard_release_before_account_change "切换认证策略为 ${target_mode}" "" "prompt"; then
+    ACTIVE_ACCOUNT=""
+    AUTH_EMAIL=""
+    AUTH_NOTE=""
+    COLAB_AUTH_MODE="$target_mode"
+    save_config
+    refresh_colab_auth_status "" 0 || true
+  fi
+}
+
 page_account_auth() {
   refresh_colab_auth_status "" 0 || true
   while true; do
     clear 2>/dev/null || true
-    local cli_ver="未安装"
-    local colab_bin=""
-    colab_bin="$(resolve_colab_bin 2>/dev/null || true)"
-    if [[ -n "$colab_bin" ]]; then
-      cli_ver="$("$colab_bin" version 2>/dev/null | head -n 1 || echo "已安装")"
-    fi
+    local cli_ver=""
+    cli_ver="$(_colab_cli_version_line)"
 
     echo "${C_BOLD}${C_CYAN}================ Google Colab 账号管理与 GCP 授权中心 ================${C_RESET}"
     echo "  运行环境       : $(format_runtime_badge)"
@@ -148,21 +177,13 @@ page_status() {
   refresh_colab_auth_status "" 0 || true
   while true; do
     clear 2>/dev/null || true
-    local phase gpu drv_ver ram_gb local_free drive_free models_dir api_ok ep ram_res dio_st dio_msg dfs_gb eng_telem eff_eng
-    phase="$(read_telemetry_field phase)"
-    eng_telem="$(read_telemetry_field engine)"
+    local phase="" eng_telem="" gpu="" drv_ver="" ram_gb="" local_free="" drive_free="" models_dir=""
+    local ram_res="" dio_st="" dio_msg="" dfs_gb="" api_ok="" eff_eng="" ep="" telem_row=""
+    telem_row="$(read_telemetry_fields phase engine gpu driver_version ram_gb local_free_gb drive_free_gb models_dir ram_resident_active drive_io_state drive_io_detail drivefs_cache_gb api_healthy)"
+    if [[ -n "$telem_row" ]]; then
+      IFS="$FIELD_SEP" read -r phase eng_telem gpu drv_ver ram_gb local_free drive_free models_dir ram_res dio_st dio_msg dfs_gb api_ok <<< "$telem_row" || true
+    fi
     eff_eng="${eng_telem:-$(resolve_effective_engine "$MODEL_PRESET")}"
-    gpu="$(read_telemetry_field gpu)"
-    drv_ver="$(read_telemetry_field driver_version)"
-    ram_gb="$(read_telemetry_field ram_gb)"
-    local_free="$(read_telemetry_field local_free_gb)"
-    drive_free="$(read_telemetry_field drive_free_gb)"
-    models_dir="$(read_telemetry_field models_dir)"
-    ram_res="$(read_telemetry_field ram_resident_active)"
-    dio_st="$(read_telemetry_field drive_io_state)"
-    dio_msg="$(read_telemetry_field drive_io_detail)"
-    dfs_gb="$(read_telemetry_field drivefs_cache_gb)"
-    api_ok="$(read_telemetry_field api_healthy)"
     ep="$(resolve_current_endpoint)"
 
     echo "${C_BOLD}${C_CYAN}==================== colabd 状态监控面板 (v${COLABD_VERSION}) ====================${C_RESET}"
@@ -284,11 +305,15 @@ action_test_request() {
 
 prompt_sync_recommended_hw() {
   local preset="$1"
-  local rec_gpu="" rec_hm="" rec_ctx="" rec_st=""
-  rec_gpu="$(model_recommended_gpu "$preset")"
-  rec_hm="$(model_recommended_high_mem "$preset")"
-  rec_ctx="$(model_recommended_context "$preset")"
-  rec_st="$(model_recommended_storage "$preset")"
+  local rec_gpu="" rec_hm="" rec_ctx="" rec_st="" hw_row=""
+  hw_row="$(model_registry fields "$preset" recommended_gpu high_mem_flag recommended_context recommended_storage 2>/dev/null || true)"
+  if [[ -n "$hw_row" ]]; then
+    IFS="$FIELD_SEP" read -r rec_gpu rec_hm rec_ctx rec_st <<< "$hw_row" || true
+  fi
+  rec_gpu="${rec_gpu:-G4}"
+  rec_hm="${rec_hm:-1}"
+  rec_ctx="${rec_ctx:-65536}"
+  rec_st="${rec_st:-auto}"
   local hm_txt="关闭 (Free 兼容)"
   [[ "$rec_hm" == "1" ]] && hm_txt="开启 (--high-mem)"
   echo ""
@@ -381,17 +406,9 @@ configure_custom_model_interactive() {
       echo ""
       echo "填写 Hugging Face 仓库 (<org>/<repo>，留空则直接按 Strata 官方目录 --family + --model 拉取):"
       read -r -p "Hugging Face 仓库 (输入 CLEAR 清空) [当前: ${CUSTOM_HF_REPO}]: " in_repo
-      if [[ "$in_repo" == "CLEAR" ]]; then
-        CUSTOM_HF_REPO=""
-      elif [[ -n "$in_repo" ]]; then
-        CUSTOM_HF_REPO="$in_repo"
-      fi
+      _apply_clearable_input CUSTOM_HF_REPO "$in_repo"
       read -r -p "文件名 (.strata/.gguf) 或 Strata 官方量化名 (留空自动探测，输入 CLEAR 清空) [当前: ${CUSTOM_HF_FILE}]: " in_file
-      if [[ "$in_file" == "CLEAR" ]]; then
-        CUSTOM_HF_FILE=""
-      elif [[ -n "$in_file" ]]; then
-        CUSTOM_HF_FILE="$in_file"
-      fi
+      _apply_clearable_input CUSTOM_HF_FILE "$in_file"
       MODEL_PRESET="strata-custom-hf"
       ENGINE_TYPE="strata"
       prompt_sync_recommended_hw "$MODEL_PRESET"
@@ -401,24 +418,12 @@ configure_custom_model_interactive() {
       echo ""
       echo "输入 Project Maya 上游模型参数 (模型 ID 或 <family>:<quant> 简写；留空则配合下方自定义 HF 仓库使用):"
       read -r -p "Maya 模型参数 (输入 CLEAR 清空) [当前: ${CUSTOM_ENGINE_FAMILY}]: " in_marg
-      if [[ "$in_marg" == "CLEAR" ]]; then
-        CUSTOM_ENGINE_FAMILY=""
-      elif [[ -n "$in_marg" ]]; then
-        CUSTOM_ENGINE_FAMILY="$in_marg"
-      fi
+      _apply_clearable_input CUSTOM_ENGINE_FAMILY "$in_marg"
       read -r -p "可选自定义 HF 仓库 (下载后自动传 --model-dir，留空跳过，CLEAR 清空) [当前: ${CUSTOM_HF_REPO}]: " in_mrepo
-      if [[ "$in_mrepo" == "CLEAR" ]]; then
-        CUSTOM_HF_REPO=""
-      elif [[ -n "$in_mrepo" ]]; then
-        CUSTOM_HF_REPO="$in_mrepo"
-      fi
+      _apply_clearable_input CUSTOM_HF_REPO "$in_mrepo"
       if [[ -n "$CUSTOM_HF_REPO" ]]; then
         read -r -p "可选指定仓库内文件名 (留空自动拉取全部权重，CLEAR 清空) [当前: ${CUSTOM_HF_FILE}]: " in_mfile
-        if [[ "$in_mfile" == "CLEAR" ]]; then
-          CUSTOM_HF_FILE=""
-        elif [[ -n "$in_mfile" ]]; then
-          CUSTOM_HF_FILE="$in_mfile"
-        fi
+        _apply_clearable_input CUSTOM_HF_FILE "$in_mfile"
       fi
       MODEL_PRESET="maya-custom"
       ENGINE_TYPE="maya"
@@ -579,13 +584,19 @@ configure_engine_tuning_interactive() {
 page_settings() {
   while true; do
     clear 2>/dev/null || true
-    local eff_eng=""
-    eff_eng="$(resolve_effective_engine "$MODEL_PRESET")"
+    local eff_eng="" cur_title="" cur_desc="" m_row=""
+    m_row="$(model_registry fields "$MODEL_PRESET" engine title desc 2>/dev/null || true)"
+    if [[ -n "$m_row" ]]; then
+      IFS="$FIELD_SEP" read -r eff_eng cur_title cur_desc <<< "$m_row" || true
+    fi
+    [[ -z "$eff_eng" ]] && eff_eng="$(resolve_effective_engine "$MODEL_PRESET")"
+    cur_title="${cur_title:-$MODEL_PRESET}"
+    cur_desc="${cur_desc:-$MODEL_PRESET}"
     echo "${C_BOLD}${C_CYAN}====================== 设置页 (自动持久化至本机 600 配置) ======================${C_RESET}"
     echo "  配置文件路径: ${CONFIG_FILE}"
     echo ""
-    echo "  1) 引擎与模型选择   : [${C_CYAN}${eff_eng}${C_RESET}] ${C_GREEN}${MODEL_PRESET}${C_RESET} — $(model_title "$MODEL_PRESET")"
-    echo "     ${C_DIM}$(model_desc "$MODEL_PRESET")${C_RESET}"
+    echo "  1) 引擎与模型选择   : [${C_CYAN}${eff_eng}${C_RESET}] ${C_GREEN}${MODEL_PRESET}${C_RESET} — ${cur_title}"
+    echo "     ${C_DIM}${cur_desc}${C_RESET}"
     echo "  2) GPU 与内存规格   : ${C_GREEN}${GPU_TYPE}${C_RESET} (高内存 --high-mem: $( [[ "$HIGH_MEM" == "1" ]] && echo "开启" || echo "关闭 / Free 兼容" ))"
     echo "  3) 运行期存储拓扑   : ${C_GREEN}${STORAGE_MODE}${C_RESET} — $(storage_desc "$STORAGE_MODE")"
     echo "  4) 下载加速与云盘写 : HF并发=${C_GREEN}${HF_DOWNLOAD_CONCURRENCY}${C_RESET} 线程 | 云盘直落=${C_GREEN}${DRIVE_WRITE_MODE}${C_RESET} ($(drive_write_mode_desc "$DRIVE_WRITE_MODE"))"
@@ -702,11 +713,7 @@ page_settings() {
         echo ""
         read -r -s -p "输入 Cloudflare Tunnel Token (留空保持不变，输入 CLEAR 清空): " cft
         echo ""
-        if [[ "$cft" == "CLEAR" ]]; then
-          CF_TUNNEL_TOKEN=""
-        elif [[ -n "$cft" ]]; then
-          CF_TUNNEL_TOKEN="$cft"
-        fi
+        _apply_clearable_input CF_TUNNEL_TOKEN "$cft"
         read -r -p "输入绑定的完整公网域名 (如 https://maya.example.com) [当前: ${CF_PUBLIC_HOSTNAME}]: " cfh
         CF_PUBLIC_HOSTNAME="${cfh:-$CF_PUBLIC_HOSTNAME}"
         save_config
@@ -716,11 +723,7 @@ page_settings() {
         echo "提示: 下载受限或私有 Hugging Face 仓库前，需先在网页同意条款并配置 Token。"
         read -r -s -p "输入 Hugging Face Token (hf_...，留空保持不变，输入 CLEAR 清空): " hft
         echo ""
-        if [[ "$hft" == "CLEAR" ]]; then
-          HF_TOKEN=""
-        elif [[ -n "$hft" ]]; then
-          HF_TOKEN="$hft"
-        fi
+        _apply_clearable_input HF_TOKEN "$hft"
         save_config
         ;;
       10)
@@ -788,30 +791,8 @@ page_settings() {
         echo "  6) 配置 Drive API Quota Project (当前: ${DRIVE_QUOTA_PROJECT:-(未设置)}；用默认客户端调 Drive API 时必填)"
         read -r -p "选择编号 [1-6，默认 4]: " ca_idx
         case "${ca_idx:-4}" in
-          1)
-            if [[ "$COLAB_AUTH_MODE" != "oauth2" ]]; then
-              if guard_release_before_account_change "切换认证策略为 oauth2" "" "prompt"; then
-                ACTIVE_ACCOUNT=""
-                AUTH_EMAIL=""
-                AUTH_NOTE=""
-                COLAB_AUTH_MODE="oauth2"
-                save_config
-                refresh_colab_auth_status "" 0 || true
-              fi
-            fi
-            ;;
-          2)
-            if [[ "$COLAB_AUTH_MODE" != "adc" ]]; then
-              if guard_release_before_account_change "切换认证策略为 adc" "" "prompt"; then
-                ACTIVE_ACCOUNT=""
-                AUTH_EMAIL=""
-                AUTH_NOTE=""
-                COLAB_AUTH_MODE="adc"
-                save_config
-                refresh_colab_auth_status "" 0 || true
-              fi
-            fi
-            ;;
+          1) _switch_default_auth_mode "oauth2" ;;
+          2) _switch_default_auth_mode "adc" ;;
           3)
             if [[ "$AUTO_GCP_AUTH" == "1" ]]; then AUTO_GCP_AUTH="0"; else AUTO_GCP_AUTH="1"; fi
             save_config
@@ -952,12 +933,8 @@ page_update() {
       fi
     fi
 
-    local cli_ver="未安装"
-    local colab_bin=""
-    colab_bin="$(resolve_colab_bin 2>/dev/null || true)"
-    if [[ -n "$colab_bin" ]]; then
-      cli_ver="$("$colab_bin" version 2>/dev/null | head -n 1 || echo "已安装")"
-    fi
+    local cli_ver=""
+    cli_ver="$(_colab_cli_version_line)"
 
     local reload_note=""
     if [[ "${UPDATE_PENDING_RELOAD:-0}" -eq 1 ]]; then
@@ -1032,10 +1009,12 @@ run_interactive_loop() {
 
   while true; do
     clear 2>/dev/null || true
-    local status_badge ep phase dio_st eff_eng
+    local status_badge="" ep="" phase="" dio_st="" dio_detail="" eff_eng="" telem_row=""
     ep="$(resolve_current_endpoint)"
-    phase="$(read_telemetry_field phase)"
-    dio_st="$(read_telemetry_field drive_io_state)"
+    telem_row="$(read_telemetry_fields phase drive_io_state drive_io_detail)"
+    if [[ -n "$telem_row" ]]; then
+      IFS="$FIELD_SEP" read -r phase dio_st dio_detail <<< "$telem_row" || true
+    fi
     eff_eng="$(resolve_effective_engine "$MODEL_PRESET")"
     if is_bg_running; then
       status_badge="${C_GREEN}● 运行中${C_RESET} (${phase:-正在连接远端...})"
@@ -1094,7 +1073,7 @@ run_interactive_loop() {
       0|q|Q)
         if [[ "$dio_st" == "streaming_api" || "$dio_st" == "writing_fuse" || "$dio_st" == "flushing" ]]; then
           echo ""
-          echo "${C_YELLOW}[注意] 远端正在向 Google Drive 直落写入或刷盘 ($(read_telemetry_field drive_io_detail))。${C_RESET}"
+          echo "${C_YELLOW}[注意] 远端正在向 Google Drive 直落写入或刷盘 (${dio_detail})。${C_RESET}"
           read -r -p "按回车立即中止写入并销毁实例，或输入 c 取消退出等待写入完成: " quit_confirm
           if [[ "${quit_confirm:-}" =~ ^[Cc]$ ]]; then
             continue

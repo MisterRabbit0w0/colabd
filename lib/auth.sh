@@ -58,14 +58,7 @@ probe_colab_command() {
 
   local sess_cfg="${COLABD_PROBE_SESSIONS_FILE:-}"
   if [[ -z "$sess_cfg" ]]; then
-    if [[ -n "$acct" ]]; then
-      sess_cfg="$(colab_session_config_path "$acct")"
-      mkdir -p "$(dirname "$sess_cfg")"
-      chmod 700 "$(dirname "$sess_cfg")" 2>/dev/null || true
-    elif [[ "$COLAB_CLI_CONFIG_DIR" != "$HOME/.config/colab-cli" ]]; then
-      sess_cfg="${COLAB_CLI_CONFIG_DIR}/sessions.json"
-      mkdir -p "$(dirname "$sess_cfg")"
-    fi
+    sess_cfg="$(resolve_session_config_arg "$acct" "1")"
   fi
 
   local adc_override="${COLABD_PROBE_ADC_FILE:-}"
@@ -76,62 +69,21 @@ probe_colab_command() {
     fi
   fi
 
-  "$host_py" - "$colab_bin" "$auth_mode" "$sess_cfg" "$adc_override" "$timeout_sec" "$@" <<'PY'
-import os
-import signal
-import subprocess
-import sys
+  local cmd=("$colab_bin")
+  [[ -n "$sess_cfg" ]] && cmd+=(--config "$sess_cfg")
+  cmd+=(--auth "$auth_mode" "$@")
 
-colab_bin, auth_mode, sess_cfg, adc_override, timeout_s = sys.argv[1:6]
-sub_args = sys.argv[6:]
+  local split_stderr="0"
+  [[ "${COLABD_PROBE_SPLIT_STDERR:-0}" == "1" ]] && split_stderr="1"
+  local timeout_msg="探测超时 (${timeout_sec}s，可能正在刷新 OAuth 令牌或网络较慢)"
 
-cmd = [colab_bin]
-if sess_cfg:
-    cmd.extend(["--config", sess_cfg])
-cmd.extend(["--auth", auth_mode])
-cmd.extend(sub_args)
-
-env = os.environ.copy()
-env["BROWSER"] = "/usr/bin/false"
-if adc_override:
-    env["GOOGLE_APPLICATION_CREDENTIALS"] = adc_override
-
-split_stderr = os.environ.get("COLABD_PROBE_SPLIT_STDERR") == "1"
-
-try:
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE if split_stderr else subprocess.STDOUT,
-        text=True,
-        env=env,
-        start_new_session=True,
-    )
-    out, err = proc.communicate(timeout=float(timeout_s))
-    if out:
-        sys.stdout.write(out)
-    if split_stderr and err:
-        sys.stderr.write(err)
-    sys.exit(proc.returncode)
-except subprocess.TimeoutExpired:
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except Exception:
-        pass
-    try:
-        proc.wait(timeout=1.0)
-    except Exception:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except Exception:
-            pass
-    sys.stdout.write(f"探测超时 ({timeout_s}s，可能正在刷新 OAuth 令牌或网络较慢)\n")
-    sys.exit(124)
-except Exception as exc:
-    sys.stdout.write(f"{exc}\n")
-    sys.exit(1)
-PY
+  if [[ -n "$adc_override" ]]; then
+    BROWSER="/usr/bin/false" GOOGLE_APPLICATION_CREDENTIALS="$adc_override" \
+      run_with_timeout_py "$timeout_sec" "$split_stderr" "0" "$timeout_msg" -- "${cmd[@]}"
+  else
+    BROWSER="/usr/bin/false" \
+      run_with_timeout_py "$timeout_sec" "$split_stderr" "0" "$timeout_msg" -- "${cmd[@]}"
+  fi
 }
 
 resolve_colab_oauth_python() {
@@ -159,8 +111,7 @@ probe_colab_identity_and_scopes() {
   local adc_file_override="${4:-}"
   local expect_full_drive="${5:-0}"
 
-  local out=""
-  local probe_err=""
+  local out="" probe_err="" probe_rc=0
   local err_dir="${STATE_DIR:-}"
   if [[ -z "$err_dir" || ! -d "$err_dir" ]]; then
     err_dir="${TMPDIR:-/tmp}"
@@ -168,39 +119,30 @@ probe_colab_identity_and_scopes() {
   err_dir="${err_dir%/}"
   local probe_err_file=""
   probe_err_file="$(mktemp "${err_dir}/probe_whoami_err.XXXXXX" 2>/dev/null || true)"
-  local probe_rc=0
+
   if [[ -n "$probe_err_file" ]]; then
-    if [[ -n "$adc_file_override" ]]; then
-      out="$(COLABD_PROBE_SPLIT_STDERR=1 COLABD_PROBE_ADC_FILE="$adc_file_override" probe_colab_command "$auth_mode" "$acct" "$timeout_sec" whoami 2>"$probe_err_file")" || probe_rc=$?
-    else
-      out="$(COLABD_PROBE_SPLIT_STDERR=1 probe_colab_command "$auth_mode" "$acct" "$timeout_sec" whoami 2>"$probe_err_file")" || probe_rc=$?
-    fi
+    out="$(COLABD_PROBE_SPLIT_STDERR=1 COLABD_PROBE_ADC_FILE="$adc_file_override" \
+      probe_colab_command "$auth_mode" "$acct" "$timeout_sec" whoami 2>"$probe_err_file")" || probe_rc=$?
     probe_err="$(cat "$probe_err_file" 2>/dev/null || true)"
     rm -f "$probe_err_file"
   else
-    if [[ -n "$adc_file_override" ]]; then
-      out="$(COLABD_PROBE_ADC_FILE="$adc_file_override" probe_colab_command "$auth_mode" "$acct" "$timeout_sec" whoami 2>/dev/null)" || probe_rc=$?
-    else
-      out="$(probe_colab_command "$auth_mode" "$acct" "$timeout_sec" whoami 2>/dev/null)" || probe_rc=$?
-    fi
+    out="$(COLABD_PROBE_ADC_FILE="$adc_file_override" \
+      probe_colab_command "$auth_mode" "$acct" "$timeout_sec" whoami 2>/dev/null)" || probe_rc=$?
   fi
+
   if [[ "$probe_rc" -ne 0 ]]; then
     if [[ "$probe_rc" -ne 124 && "$auth_mode" == "oauth2" ]]; then
+      local inspect_args=(oauth-inspect-active --timeout "$timeout_sec")
+      [[ "$expect_full_drive" == "1" ]] && inspect_args+=(--expect-full-drive)
       local direct_row=""
-      if [[ "$expect_full_drive" == "1" ]]; then
-        direct_row="$(account_store oauth-inspect-active --timeout "$timeout_sec" --expect-full-drive 2>/dev/null || true)"
-      else
-        direct_row="$(account_store oauth-inspect-active --timeout "$timeout_sec" 2>/dev/null || true)"
-      fi
+      direct_row="$(account_store "${inspect_args[@]}" 2>/dev/null || true)"
       if [[ -n "$direct_row" ]]; then
         printf '%s\n' "$direct_row"
         return 0
       fi
-      local combined_probe_out="${out}"
-      if [[ -n "$probe_err" ]]; then
-        combined_probe_out="${combined_probe_out}
+      local combined_probe_out="$out"
+      [[ -n "$probe_err" ]] && combined_probe_out="${combined_probe_out}
 ${probe_err}"
-      fi
       local combined_probe_lower=""
       combined_probe_lower="$(printf '%s' "$combined_probe_out" | tr '[:upper:]' '[:lower:]')"
       case "$combined_probe_lower" in
@@ -217,25 +159,20 @@ ${probe_err}"
     adc_for_parse="$(colab_adc_credentials_path "$acct" 2>/dev/null || true)"
   fi
 
+  local parse_args=(parse-whoami "$auth_mode" - --adc-file "$adc_for_parse")
+  [[ "$expect_full_drive" == "1" ]] && parse_args+=(--expect-full-drive)
+
   local parsed_row=""
-  if [[ "$expect_full_drive" == "1" ]]; then
-    parsed_row="$(printf '%s' "$out" | account_store parse-whoami "$auth_mode" - --adc-file "$adc_for_parse" --expect-full-drive)"
-  else
-    parsed_row="$(printf '%s' "$out" | account_store parse-whoami "$auth_mode" - --adc-file "$adc_for_parse")"
-  fi
+  parsed_row="$(printf '%s' "$out" | account_store "${parse_args[@]}")"
 
   # colab whoami downscopes OAuth2 refresh to the 6 PUBLIC_SCOPES, hiding full `drive` scope even
   # when the underlying refresh_token (e.g. custom Desktop OAuth client) carries it. Probe directly!
   if [[ "$auth_mode" == "oauth2" && -n "$parsed_row" ]]; then
-    local p_email="" p_chk="" p_mreq="" p_mopt="" p_scopes=""
-    IFS="$FIELD_SEP" read -r p_email p_chk p_mreq p_mopt p_scopes <<< "$parsed_row"
+    local p_chk="" p_scopes=""
+    IFS="$FIELD_SEP" read -r _ p_chk _ _ p_scopes <<< "$parsed_row"
     if [[ "$p_chk" == "1" && ",${p_scopes}," != *",https://www.googleapis.com/auth/drive,"* ]]; then
       if account_store oauth-check-drive-scope --skip-default-client --timeout "$timeout_sec" >/dev/null 2>&1; then
-        if [[ "$expect_full_drive" == "1" ]]; then
-          parsed_row="$(printf '%s' "$out" | account_store parse-whoami "$auth_mode" - --adc-file "$adc_for_parse" --expect-full-drive --extra-scope "https://www.googleapis.com/auth/drive")"
-        else
-          parsed_row="$(printf '%s' "$out" | account_store parse-whoami "$auth_mode" - --adc-file "$adc_for_parse" --extra-scope "https://www.googleapis.com/auth/drive")"
-        fi
+        parsed_row="$(printf '%s' "$out" | account_store "${parse_args[@]}" --extra-scope "https://www.googleapis.com/auth/drive")"
       fi
     fi
   fi
@@ -252,39 +189,29 @@ _has_local_auth_credentials() {
     [[ -n "$adc_file" && -f "$adc_file" ]]
     return $?
   fi
-  if account_store oauth-has-active >/dev/null 2>&1; then
-    return 0
-  fi
-  if [[ -n "$acct" ]] && account_store exists "$ACCOUNTS_DIR" "$acct" >/dev/null 2>&1; then
-    return 0
-  fi
+  account_store oauth-has-active >/dev/null 2>&1 && return 0
+  [[ -n "$acct" ]] && account_store exists "$ACCOUNTS_DIR" "$acct" >/dev/null 2>&1 && return 0
   return 1
 }
 
 format_short_scopes() {
-  local csv="${1:-}"
-  local out=""
-  local rest="$csv"
+  local rest="${1:-}"
+  local out="" item="" short=""
   while [[ -n "$rest" ]]; do
-    local item="${rest%%,*}"
+    item="${rest%%,*}"
     if [[ "$rest" == *","* ]]; then
       rest="${rest#*,}"
     else
       rest=""
     fi
-    local short="${item##*/}"
-    if [[ -n "$out" ]]; then
-      out="${out}, ${short}"
-    else
-      out="${short}"
-    fi
+    short="${item##*/}"
+    out="${out:+${out}, }${short}"
   done
   echo "$out"
 }
 
 _sessions_output_indicates_auth_error() {
-  local txt="${1:-}"
-  case "$txt" in
+  case "${1:-}" in
     *"No valid default credentials found"*|*"Not authenticated"*|*"ACCESS_TOKEN_SCOPE_INSUFFICIENT"*|*"invalid_scope"*|*"HTTP 403"*|*"HTTP 401"*|*"Unauthorized"*)
       return 0
       ;;
@@ -303,17 +230,13 @@ _adopt_external_login_if_valid() {
   local save_out=""
   if [[ "$mode" == "oauth2" ]]; then
     save_out="$(account_store oauth-save-account "$ACCOUNTS_DIR" "$email" \
-      --scopes-csv "$scopes_csv" \
-      --missing-req-csv "" \
-      --missing-opt-csv "$missing_opt" 2>/dev/null || true)"
+      --scopes-csv "$scopes_csv" --missing-req-csv "" --missing-opt-csv "$missing_opt" 2>/dev/null || true)"
   else
     local adc_src=""
     adc_src="$(colab_adc_credentials_path "" 2>/dev/null || true)"
     [[ -z "$adc_src" || ! -f "$adc_src" ]] && return 1
     save_out="$(account_store adc-save-account "$ACCOUNTS_DIR" "$email" "$adc_src" \
-      --scopes-csv "$scopes_csv" \
-      --missing-req-csv "" \
-      --missing-opt-csv "$missing_opt" 2>/dev/null || true)"
+      --scopes-csv "$scopes_csv" --missing-req-csv "" --missing-opt-csv "$missing_opt" 2>/dev/null || true)"
   fi
 
   [[ -z "$save_out" ]] && return 1
@@ -321,8 +244,8 @@ _adopt_external_login_if_valid() {
   IFS=$'\t' read -r _ adopted_id _ <<< "$save_out"
   [[ -z "$adopted_id" ]] && return 1
 
-  local old_sess_cfg new_sess_cfg
-  old_sess_cfg="${COLAB_CLI_CONFIG_DIR}/sessions.json"
+  local old_sess_cfg="${COLAB_CLI_CONFIG_DIR}/sessions.json"
+  local new_sess_cfg=""
   new_sess_cfg="$(colab_session_config_path "$adopted_id")"
   if [[ "$old_sess_cfg" != "$new_sess_cfg" ]]; then
     account_store sessions-migrate "$old_sess_cfg" "$new_sess_cfg" >/dev/null 2>&1 || true
@@ -365,12 +288,10 @@ refresh_colab_auth_status() {
         ACTIVE_ACCOUNT="$resolved_id"
         save_config
       fi
-      local meta_mode meta_email meta_note meta_mreq meta_mopt
-      meta_mode="$(account_store meta-get "$ACCOUNTS_DIR" "$ACTIVE_ACCOUNT" auth_mode 2>/dev/null || true)"
-      meta_email="$(account_store meta-get "$ACCOUNTS_DIR" "$ACTIVE_ACCOUNT" email 2>/dev/null || true)"
-      meta_note="$(account_store meta-get "$ACCOUNTS_DIR" "$ACTIVE_ACCOUNT" note 2>/dev/null || true)"
-      meta_mreq="$(account_store meta-get "$ACCOUNTS_DIR" "$ACTIVE_ACCOUNT" missing_required_scopes 2>/dev/null || true)"
-      meta_mopt="$(account_store meta-get "$ACCOUNTS_DIR" "$ACTIVE_ACCOUNT" missing_optional_scopes 2>/dev/null || true)"
+      local meta_row="" meta_mode="" meta_email="" meta_note="" meta_mreq="" meta_mopt=""
+      meta_row="$(account_store meta-fields "$ACCOUNTS_DIR" "$ACTIVE_ACCOUNT" \
+        auth_mode email note missing_required_scopes missing_optional_scopes 2>/dev/null || true)"
+      IFS="$FIELD_SEP" read -r meta_mode meta_email meta_note meta_mreq meta_mopt <<< "$meta_row"
       if [[ "$meta_mode" == "oauth2" || "$meta_mode" == "adc" ]]; then
         COLAB_AUTH_MODE="$meta_mode"
       fi
@@ -404,9 +325,7 @@ refresh_colab_auth_status() {
     fi
   fi
 
-  local probe_out=""
-  local probe_rc=0
-  local sess_ok=0
+  local probe_out="" probe_rc=0 sess_ok=0
   if probe_out="$(probe_colab_command "$COLAB_AUTH_MODE" "$ACTIVE_ACCOUNT" "$timeout_sec" sessions 2>/dev/null)"; then
     if ! _sessions_output_indicates_auth_error "$probe_out"; then
       sess_ok=1
@@ -419,17 +338,14 @@ refresh_colab_auth_status() {
     local first_line=""
     first_line="$(printf '%s\n' "$probe_out" | awk 'NF {print; exit}')"
     AUTH_DETAIL="${first_line:-凭证有效}"
-    if [[ "${#AUTH_DETAIL}" -gt 72 ]]; then
-      AUTH_DETAIL="${AUTH_DETAIL:0:72}"
-    fi
+    [[ "${#AUTH_DETAIL}" -gt 72 ]] && AUTH_DETAIL="${AUTH_DETAIL:0:72}"
 
     # Always verify ADC via whoami (because real `colab --auth adc sessions` swallows SystemExit on empty sessions!),
     # and re-verify when forced, un-adopted, missing email, or previously flagged missing_required_scopes.
     if [[ "$COLAB_AUTH_MODE" == "adc" || "$force_whoami" == "1" || -z "$ACTIVE_ACCOUNT" || -z "$AUTH_EMAIL" || -n "$AUTH_MISSING_REQ_SCOPES" ]]; then
-      local w_tsv=""
-      local w_rc=0
+      local w_tsv="" w_rc=0
       if w_tsv="$(probe_colab_identity_and_scopes "$COLAB_AUTH_MODE" "$ACTIVE_ACCOUNT" "$timeout_sec" 2>/dev/null)"; then
-        local w_email w_checked w_mreq w_mopt w_scopes
+        local w_email="" w_checked="" w_mreq="" w_mopt="" w_scopes=""
         IFS="$FIELD_SEP" read -r w_email w_checked w_mreq w_mopt w_scopes <<< "$w_tsv"
         [[ -n "$w_email" ]] && AUTH_EMAIL="$w_email"
         if [[ "$w_checked" == "1" ]]; then
@@ -437,9 +353,7 @@ refresh_colab_auth_status() {
           AUTH_MISSING_OPT_SCOPES="$w_mopt"
           if [[ -n "$ACTIVE_ACCOUNT" ]]; then
             account_store meta-set "$ACCOUNTS_DIR" "$ACTIVE_ACCOUNT" \
-              --scopes-csv "$w_scopes" \
-              --missing-req-csv "$w_mreq" \
-              --missing-opt-csv "$w_mopt" >/dev/null 2>&1 || true
+              --scopes-csv "$w_scopes" --missing-req-csv "$w_mreq" --missing-opt-csv "$w_mopt" >/dev/null 2>&1 || true
           fi
         fi
 
@@ -458,10 +372,10 @@ refresh_colab_auth_status() {
           if [[ "$w_rc" -eq 124 ]]; then
             AUTH_STATE="timeout"
             AUTH_DETAIL="ADC 认证状态探测超时 (${timeout_sec}s，可能正在刷新令牌或网络较慢)"
-            return 1
+          else
+            AUTH_STATE="unauth"
+            AUTH_DETAIL="ADC 凭证无效或已过期 (请运行 colabd auth refresh ${ACTIVE_ACCOUNT})"
           fi
-          AUTH_STATE="unauth"
-          AUTH_DETAIL="ADC 凭证无效或已过期 (请运行 colabd auth refresh ${ACTIVE_ACCOUNT})"
           return 1
         fi
       fi
@@ -475,49 +389,44 @@ refresh_colab_auth_status() {
 
     AUTH_STATE="ok"
     return 0
-  else
-    # Timeout (rc=124) while local credentials exist is a slow OAuth refresh / network stall,
-    # NOT an expired/logged-out account — never misreport it as `unauth`!
-    if [[ "$probe_rc" -eq 124 ]] && _has_local_auth_credentials "$COLAB_AUTH_MODE" "$ACTIVE_ACCOUNT"; then
-      AUTH_STATE="timeout"
-      AUTH_DETAIL="认证状态探测超时 (${timeout_sec}s，可能正在刷新 OAuth 令牌或网络较慢；本地凭证保留)"
-      return 1
-    fi
+  fi
 
-    # sessions failed — inspect whoami to distinguish missing scopes (403) from truly unauthenticated
-    local w_tsv=""
-    if w_tsv="$(probe_colab_identity_and_scopes "$COLAB_AUTH_MODE" "$ACTIVE_ACCOUNT" "$timeout_sec" 2>/dev/null)"; then
-      local w_email w_checked w_mreq w_mopt w_scopes
-      IFS="$FIELD_SEP" read -r w_email w_checked w_mreq w_mopt w_scopes <<< "$w_tsv"
-      [[ -n "$w_email" ]] && AUTH_EMAIL="$w_email"
-      if [[ "$w_checked" == "1" && -n "$w_mreq" ]]; then
-        AUTH_MISSING_REQ_SCOPES="$w_mreq"
-        AUTH_MISSING_OPT_SCOPES="$w_mopt"
-        if [[ -n "$ACTIVE_ACCOUNT" ]]; then
-          account_store meta-set "$ACCOUNTS_DIR" "$ACTIVE_ACCOUNT" \
-            --scopes-csv "$w_scopes" \
-            --missing-req-csv "$w_mreq" \
-            --missing-opt-csv "$w_mopt" >/dev/null 2>&1 || true
-        fi
-        AUTH_STATE="insufficient_scope"
-        AUTH_DETAIL="权限域不足: 缺少 $(format_short_scopes "$w_mreq") (请运行 colabd auth refresh 补齐)"
-        return 1
-      fi
-    fi
-
-    AUTH_STATE="unauth"
-    local err_line=""
-    err_line="$(printf '%s\n' "$probe_out" | awk 'NF {line=$0} END {print line}')"
-    AUTH_DETAIL="${err_line:-未登录或令牌失效}"
-    if [[ "${#AUTH_DETAIL}" -gt 72 ]]; then
-      AUTH_DETAIL="${AUTH_DETAIL:0:72}"
-    fi
-    if [[ -z "$ACTIVE_ACCOUNT" ]]; then
-      AUTH_EMAIL=""
-      AUTH_NOTE=""
-    fi
+  # Timeout (rc=124) while local credentials exist is a slow OAuth refresh / network stall, NOT `unauth`!
+  if [[ "$probe_rc" -eq 124 ]] && _has_local_auth_credentials "$COLAB_AUTH_MODE" "$ACTIVE_ACCOUNT"; then
+    AUTH_STATE="timeout"
+    AUTH_DETAIL="认证状态探测超时 (${timeout_sec}s，可能正在刷新 OAuth 令牌或网络较慢；本地凭证保留)"
     return 1
   fi
+
+  # sessions failed — inspect whoami to distinguish missing scopes (403) from truly unauthenticated
+  local w_tsv=""
+  if w_tsv="$(probe_colab_identity_and_scopes "$COLAB_AUTH_MODE" "$ACTIVE_ACCOUNT" "$timeout_sec" 2>/dev/null)"; then
+    local w_email="" w_checked="" w_mreq="" w_mopt="" w_scopes=""
+    IFS="$FIELD_SEP" read -r w_email w_checked w_mreq w_mopt w_scopes <<< "$w_tsv"
+    [[ -n "$w_email" ]] && AUTH_EMAIL="$w_email"
+    if [[ "$w_checked" == "1" && -n "$w_mreq" ]]; then
+      AUTH_MISSING_REQ_SCOPES="$w_mreq"
+      AUTH_MISSING_OPT_SCOPES="$w_mopt"
+      if [[ -n "$ACTIVE_ACCOUNT" ]]; then
+        account_store meta-set "$ACCOUNTS_DIR" "$ACTIVE_ACCOUNT" \
+          --scopes-csv "$w_scopes" --missing-req-csv "$w_mreq" --missing-opt-csv "$w_mopt" >/dev/null 2>&1 || true
+      fi
+      AUTH_STATE="insufficient_scope"
+      AUTH_DETAIL="权限域不足: 缺少 $(format_short_scopes "$w_mreq") (请运行 colabd auth refresh 补齐)"
+      return 1
+    fi
+  fi
+
+  AUTH_STATE="unauth"
+  local err_line=""
+  err_line="$(printf '%s\n' "$probe_out" | awk 'NF {line=$0} END {print line}')"
+  AUTH_DETAIL="${err_line:-未登录或令牌失效}"
+  [[ "${#AUTH_DETAIL}" -gt 72 ]] && AUTH_DETAIL="${AUTH_DETAIL:0:72}"
+  if [[ -z "$ACTIVE_ACCOUNT" ]]; then
+    AUTH_EMAIL=""
+    AUTH_NOTE=""
+  fi
+  return 1
 }
 
 format_auth_badge() {
@@ -557,25 +466,17 @@ format_auth_badge() {
 }
 
 sync_active_oauth_to_profile() {
-  if [[ -z "$ACTIVE_ACCOUNT" ]]; then
-    return 0
-  fi
-  if ! account_store exists "$ACCOUNTS_DIR" "$ACTIVE_ACCOUNT" >/dev/null 2>&1; then
-    return 0
-  fi
-  local pmode pemail
-  pmode="$(account_store meta-get "$ACCOUNTS_DIR" "$ACTIVE_ACCOUNT" auth_mode 2>/dev/null || true)"
-  pemail="$(account_store meta-get "$ACCOUNTS_DIR" "$ACTIVE_ACCOUNT" email 2>/dev/null || true)"
-  if [[ "$pmode" != "oauth2" || -z "$pemail" ]]; then
-    return 0
-  fi
+  [[ -z "$ACTIVE_ACCOUNT" ]] && return 0
+  account_store exists "$ACCOUNTS_DIR" "$ACTIVE_ACCOUNT" >/dev/null 2>&1 || return 0
+  local row="" pmode="" pemail=""
+  row="$(account_store meta-fields "$ACCOUNTS_DIR" "$ACTIVE_ACCOUNT" auth_mode email 2>/dev/null || true)"
+  IFS="$FIELD_SEP" read -r pmode pemail <<< "$row"
+  [[ "$pmode" != "oauth2" || -z "$pemail" ]] && return 0
+
   if account_store oauth-has-active >/dev/null 2>&1; then
-    # Guard against external keyring drift: if active token carries a different email, do NOT overwrite pemail's slot!
     local peek_email=""
     peek_email="$(account_store oauth-peek-active-email 2>/dev/null || true)"
-    if [[ -n "$peek_email" && "$peek_email" != "$pemail" ]]; then
-      return 0
-    fi
+    [[ -n "$peek_email" && "$peek_email" != "$pemail" ]] && return 0
     account_store oauth-save-account "$ACCOUNTS_DIR" "$pemail" >/dev/null 2>&1 || true
   fi
   return 0
@@ -643,12 +544,10 @@ print_saved_accounts_table() {
     return 1
   fi
 
-  local acc_id mode note has_cred scope_st scount snames
+  local acc_id="" mode="" note="" has_cred="" scope_st="" scount="" snames=""
   while IFS="$FIELD_SEP" read -r acc_id mode _ note has_cred scope_st scount snames _; do
     [[ -z "$acc_id" ]] && continue
-    local marker=" "
-    local color=""
-    local end_color=""
+    local marker=" " color="" end_color=""
     if [[ "$acc_id" == "$ACTIVE_ACCOUNT" ]]; then
       marker="*"
       color="${C_GREEN}"
@@ -663,14 +562,10 @@ print_saved_accounts_table() {
     esac
 
     local cred_warn=""
-    if [[ "$has_cred" != "1" ]]; then
-      cred_warn=" ${C_RED}[凭证缺失]${C_RESET}"
-    fi
+    [[ "$has_cred" != "1" ]] && cred_warn=" ${C_RED}[凭证缺失]${C_RESET}"
 
     local sess_info="活跃实例: 0"
-    if [[ "${scount:-0}" -gt 0 ]]; then
-      sess_info="${C_YELLOW}活跃实例: ${scount} (${snames})${C_RESET}"
-    fi
+    [[ "${scount:-0}" -gt 0 ]] && sess_info="${C_YELLOW}活跃实例: ${scount} (${snames})${C_RESET}"
 
     local note_part=""
     [[ -n "$note" ]] && note_part="  备注: ${note}"
@@ -685,6 +580,18 @@ resolve_account_id() {
   local query="${1:-}"
   [[ -z "$query" ]] && return 1
   account_store resolve-id "$ACCOUNTS_DIR" "$query" 2>/dev/null
+}
+
+_abort_auth_attempt() {
+  local mode="$1"
+  local backup_file="$2"
+  local tmp_sess="$3"
+  local tmp_adc="$4"
+  local do_refresh="${5:-1}"
+  [[ "$mode" == "oauth2" ]] && restore_oauth_swap_if_needed
+  rm -f "$backup_file" "$tmp_sess" "${tmp_sess}.lock" "$tmp_adc"
+  [[ "$do_refresh" == "1" ]] && { refresh_colab_auth_status "" 0 || true; }
+  return 0
 }
 
 # Unified login + scope validation + identity dedup + in-place refresh engine.
@@ -712,57 +619,44 @@ _authenticate_and_save_account() {
 
   local tmp_sess="${STATE_DIR}/login_probe_sessions.$$.json"
   local tmp_adc="${STATE_DIR}/adc_candidate.$$.json"
-
   local supports_whoami=0
-  if "$colab_bin" whoami --help >/dev/null 2>&1; then
-    supports_whoami=1
-  fi
+  "$colab_bin" whoami --help >/dev/null 2>&1 && supports_whoami=1
 
   while true; do
     rm -f "$tmp_sess" "${tmp_sess}.lock" "$tmp_adc"
 
-    local oauth_py=""
+    local oauth_py="" client_info_row=""
     oauth_py="$(resolve_colab_oauth_python "$colab_bin" 2>/dev/null || true)"
-    local oauth_client_kind="default"
-    local oauth_requests_full_drive="0"
-    local custom_oauth_cfg_path=""
-    local client_info_row=""
     if [[ -n "$oauth_py" ]]; then
       client_info_row="$(COLAB_CLI_CONFIG_DIR="$COLAB_CLI_CONFIG_DIR" "$oauth_py" "${COLABD_LIB_DIR}/account_store.py" oauth-client-info 2>/dev/null || true)"
     else
       client_info_row="$(account_store oauth-client-info 2>/dev/null || true)"
     fi
+    local oauth_client_kind="default" oauth_requests_full_drive="0" custom_oauth_cfg_path=""
     if [[ -n "$client_info_row" ]]; then
       IFS="$FIELD_SEP" read -r oauth_client_kind oauth_requests_full_drive custom_oauth_cfg_path <<< "$client_info_row"
     fi
 
     if [[ "$mode" == "oauth2" ]]; then
-      # Clear ONLY local keyring (never call Google /revoke before login: colab_cli already passes
-      # prompt="consent", and revoking the shared Cloud SDK client_id would also kill gcloud ADC!)
+      # Clear ONLY local keyring (never revoke shared Cloud SDK client_id before login).
       OAUTH_SWAP_BACKUP_FILE="$backup_file"
       OAUTH_SWAP_HAD_PREV="$had_prev"
       OAUTH_SWAP_ACTIVE=1
       echo "${C_CYAN}[准备授权] 正在清除本地活跃 OAuth 2.0 令牌以便拉起完整权限勾选页...${C_RESET}"
       account_store oauth-clear-active >/dev/null 2>&1 || true
 
-      # Default Cloud SDK client (764086051850) uses Google's 6 verified PUBLIC_SCOPES (including drive.file)
-      # to avoid Google's "This app is blocked" ("此应用已被阻止") block on restricted full `auth/drive`.
-      # Custom Desktop OAuth clients (~/.colab-cli-oauth-config.json) automatically request all 7 scopes.
       if [[ "${COLABD_USE_NATIVE_OAUTH_LOGIN:-0}" != "1" && -n "$oauth_py" ]]; then
         if [[ "$oauth_requests_full_drive" == "1" ]]; then
           echo "${C_CYAN}[OAuth 2.0 授权] 请打开下方链接登录目标 Google 账号，务必勾选【全部复选框 (建议点击「全选」)：Colab / Google Cloud / 完整 Google Drive / 个人资料与邮箱】完成授权：${C_RESET}"
         else
           echo "${C_CYAN}[OAuth 2.0 授权] 请打开下方链接登录目标 Google 账号，务必勾选【全部 6 项官方复选框 (建议点击「全选」)：Colab / Google Cloud / Google Drive (drive.file) / 个人资料与邮箱】，然后粘贴授权码：${C_RESET}"
         fi
-        # NEVER redirect stdout/stderr to /dev/null here: interactive OAuth prompts & local-server URLs
-        # must remain visible to the user (--quiet suppresses only the trailing storage-kind token).
+        # NEVER redirect stdout/stderr to /dev/null here (--quiet suppresses only trailing storage-kind token).
         COLAB_CLI_CONFIG_DIR="$COLAB_CLI_CONFIG_DIR" \
           "$oauth_py" "${COLABD_LIB_DIR}/account_store.py" oauth-login --colab-config-dir "$COLAB_CLI_CONFIG_DIR" --quiet || true
       else
         oauth_requests_full_drive="0"
         echo "${C_CYAN}[OAuth 2.0 授权] 请打开下方链接登录目标 Google 账号，务必勾选【全部 6 项官方复选框 (建议点击「全选」)：Colab / Google Cloud / Google Drive (drive.file) / 个人资料与邮箱】，然后粘贴授权码：${C_RESET}"
-        # NEVER redirect stdout/stderr here: real colab prints the URL to stderr and input() prompt to stdout!
-        # OAUTHLIB_RELAX_TOKEN_SCOPE=1 prevents oauthlib from crashing before colabd inspects missing scopes.
         if [[ "$supports_whoami" -eq 1 ]]; then
           OAUTHLIB_RELAX_TOKEN_SCOPE=1 "$colab_bin" --config "$tmp_sess" --auth oauth2 whoami || true
         else
@@ -777,9 +671,7 @@ _authenticate_and_save_account() {
         else
           echo "${C_DIM}  提示: 若企业/学校 Google Workspace 账号仍提示「此应用已被阻止」，请改用个人 @gmail.com 账号，或联系管理员信任客户端 764086051850-6qr4p6gpi6hn506pt8ejuq83di341hur.apps.googleusercontent.com，或配置自建 ~/.colab-cli-oauth-config.json。${C_RESET}"
         fi
-        restore_oauth_swap_if_needed
-        rm -f "$tmp_sess" "${tmp_sess}.lock"
-        refresh_colab_auth_status "" 0 || true
+        _abort_auth_attempt "$mode" "$backup_file" "$tmp_sess" "$tmp_adc" "1"
         return 1
       fi
     else
@@ -788,27 +680,23 @@ _authenticate_and_save_account() {
         rm -f "$backup_file" "$tmp_sess" "${tmp_sess}.lock"
         return 1
       fi
-      if [[ "$oauth_requests_full_drive" == "1" && -n "$custom_oauth_cfg_path" ]]; then
-        echo "${C_CYAN}[ADC 授权] 检测到自定义 OAuth 客户端 (${custom_oauth_cfg_path})，正在拉起 gcloud ADC 登录 (含 colaboratory 与完整 Google Drive 权限域)...${C_RESET}"
-        if ! gcloud auth application-default login --client-id-file="$custom_oauth_cfg_path" --scopes="$ADC_FULL_DRIVE_SCOPES"; then
-          echo "${C_RED}[失败] gcloud ADC 登录未完成或被取消。${C_RESET}"
-          rm -f "$backup_file" "$tmp_sess" "${tmp_sess}.lock"
-          return 1
+      local gcloud_args=(auth application-default login)
+      if [[ "$oauth_requests_full_drive" == "1" ]]; then
+        if [[ -n "$custom_oauth_cfg_path" ]]; then
+          echo "${C_CYAN}[ADC 授权] 检测到自定义 OAuth 客户端 (${custom_oauth_cfg_path})，正在拉起 gcloud ADC 登录 (含 colaboratory 与完整 Google Drive 权限域)...${C_RESET}"
+          gcloud_args+=(--client-id-file="$custom_oauth_cfg_path")
+        else
+          echo "${C_CYAN}[ADC 授权] 正在拉起 gcloud ADC 登录 (含 colaboratory 与完整 Google Drive 权限域)...${C_RESET}"
         fi
-      elif [[ "$oauth_requests_full_drive" == "1" ]]; then
-        echo "${C_CYAN}[ADC 授权] 正在拉起 gcloud ADC 登录 (含 colaboratory 与完整 Google Drive 权限域)...${C_RESET}"
-        if ! gcloud auth application-default login --scopes="$ADC_FULL_DRIVE_SCOPES"; then
-          echo "${C_RED}[失败] gcloud ADC 登录未完成或被取消。${C_RESET}"
-          rm -f "$backup_file" "$tmp_sess" "${tmp_sess}.lock"
-          return 1
-        fi
+        gcloud_args+=(--scopes="$ADC_FULL_DRIVE_SCOPES")
       else
         echo "${C_CYAN}[ADC 授权] 正在拉起 gcloud ADC 登录 (官方 colaboratory 权限域)...${C_RESET}"
-        if ! gcloud auth application-default login --scopes="$ADC_SCOPES"; then
-          echo "${C_RED}[失败] gcloud ADC 登录未完成或被取消。${C_RESET}"
-          rm -f "$backup_file" "$tmp_sess" "${tmp_sess}.lock"
-          return 1
-        fi
+        gcloud_args+=(--scopes="$ADC_SCOPES")
+      fi
+      if ! gcloud "${gcloud_args[@]}"; then
+        echo "${C_RED}[失败] gcloud ADC 登录未完成或被取消。${C_RESET}"
+        rm -f "$backup_file" "$tmp_sess" "${tmp_sess}.lock"
+        return 1
       fi
       local adc_src="${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}/application_default_credentials.json"
       if [[ ! -f "$adc_src" ]]; then
@@ -820,14 +708,12 @@ _authenticate_and_save_account() {
       chmod 600 "$tmp_adc" 2>/dev/null || true
     fi
 
-    # Validate identity and granted scopes using isolated $tmp_sess (NEVER touching ~/.config/colab-cli/sessions.json!)
-    local w_tsv=""
-    local adc_probe_arg=""
+    # Validate identity and granted scopes using isolated $tmp_sess
+    local w_tsv="" adc_probe_arg="" probe_err_txt=""
     local tmp_probe_err="${STATE_DIR}/login_probe_err.$$.txt"
     : > "$tmp_probe_err"
     [[ "$mode" == "adc" ]] && adc_probe_arg="$tmp_adc"
     w_tsv="$(COLABD_PROBE_SESSIONS_FILE="$tmp_sess" probe_colab_identity_and_scopes "$mode" "" "$COLABD_AUTH_PROBE_TIMEOUT" "$adc_probe_arg" "$oauth_requests_full_drive" 2>"$tmp_probe_err" || true)"
-    local probe_err_txt=""
     probe_err_txt="$(cat "$tmp_probe_err" 2>/dev/null || true)"
     rm -f "$tmp_probe_err"
 
@@ -835,7 +721,6 @@ _authenticate_and_save_account() {
     if [[ -n "$w_tsv" ]]; then
       IFS="$FIELD_SEP" read -r new_email scope_checked missing_req missing_opt all_scopes <<< "$w_tsv"
     fi
-
     if [[ -z "$new_email" && "$mode" == "adc" ]]; then
       new_email="$(account_store adc-extract-email "$tmp_adc" 2>/dev/null || true)"
     fi
@@ -859,56 +744,33 @@ _authenticate_and_save_account() {
       fi
 
       if [[ "$interactive_retry" == "1" ]]; then
+        local retry_yn=""
         read -r -p "是否立即清除该残缺令牌并重新授权? [Y/n]: " retry_yn
-        if [[ ! "${retry_yn:-Y}" =~ ^[Nn]$ ]]; then
-          continue
-        fi
+        [[ ! "${retry_yn:-Y}" =~ ^[Nn]$ ]] && continue
       fi
-
       echo "${C_YELLOW}[已中止] 未保存残缺凭证，正在恢复原账号状态...${C_RESET}"
-      if [[ "$mode" == "oauth2" ]]; then
-        restore_oauth_swap_if_needed
-      fi
-      rm -f "$backup_file" "$tmp_sess" "${tmp_sess}.lock" "$tmp_adc"
-      refresh_colab_auth_status "" 0 || true
+      _abort_auth_attempt "$mode" "$backup_file" "$tmp_sess" "$tmp_adc" "1"
       return 1
     fi
 
-    # 2. Verify actual Colab backend access using $tmp_sess (and detect swallowed SystemExit in ADC!)
-    local sess_check_out=""
-    local sess_check_ok=0
-    if [[ "$mode" == "adc" ]]; then
-      if sess_check_out="$(COLABD_PROBE_SESSIONS_FILE="$tmp_sess" COLABD_PROBE_ADC_FILE="$tmp_adc" probe_colab_command "$mode" "" "$COLABD_AUTH_PROBE_TIMEOUT" sessions 2>&1)"; then
-        if ! _sessions_output_indicates_auth_error "$sess_check_out"; then
-          sess_check_ok=1
-        fi
-      fi
-    else
-      if sess_check_out="$(COLABD_PROBE_SESSIONS_FILE="$tmp_sess" probe_colab_command "$mode" "" "$COLABD_AUTH_PROBE_TIMEOUT" sessions 2>&1)"; then
-        if ! _sessions_output_indicates_auth_error "$sess_check_out"; then
-          sess_check_ok=1
-        fi
-      fi
+    # 2. Verify actual Colab backend access using $tmp_sess
+    local sess_check_out="" sess_check_ok=0
+    if sess_check_out="$(COLABD_PROBE_SESSIONS_FILE="$tmp_sess" COLABD_PROBE_ADC_FILE="$adc_probe_arg" probe_colab_command "$mode" "" "$COLABD_AUTH_PROBE_TIMEOUT" sessions 2>&1)"; then
+      ! _sessions_output_indicates_auth_error "$sess_check_out" && sess_check_ok=1
     fi
 
     if [[ "$sess_check_ok" -ne 1 ]]; then
       echo "${C_RED}[校验失败] 凭证未能通过 Colab 后端访问测试: ${sess_check_out}${C_RESET}"
       if [[ "$interactive_retry" == "1" ]]; then
+        local retry_yn=""
         read -r -p "是否立即重新授权? [Y/n]: " retry_yn
-        if [[ ! "${retry_yn:-Y}" =~ ^[Nn]$ ]]; then
-          continue
-        fi
+        [[ ! "${retry_yn:-Y}" =~ ^[Nn]$ ]] && continue
       fi
-      if [[ "$mode" == "oauth2" ]]; then
-        restore_oauth_swap_if_needed
-      fi
-      rm -f "$backup_file" "$tmp_sess" "${tmp_sess}.lock" "$tmp_adc"
-      refresh_colab_auth_status "" 0 || true
+      _abort_auth_attempt "$mode" "$backup_file" "$tmp_sess" "$tmp_adc" "1"
       return 1
     fi
 
-    # 3. Recommended optional scopes warning (only for scopes actually requested — e.g. full `drive`
-    #    on a custom Desktop OAuth client or `userinfo.email` on ADC — never looping on default client)
+    # 3. Recommended optional scopes warning
     if [[ "$scope_checked" == "1" && -n "$missing_opt" ]]; then
       echo ""
       echo "${C_YELLOW}[权限提示] 账号 '${new_email}' 缺少推荐权限域: $(format_short_scopes "$missing_opt")${C_RESET}"
@@ -918,15 +780,13 @@ _authenticate_and_save_account() {
         echo "  说明: 缺少可选身份权限域 ($(format_short_scopes "$missing_opt"))，建议补齐以便完整展示账号信息。"
       fi
       if [[ "$interactive_retry" == "1" ]]; then
+        local opt_retry=""
         read -r -p "是否立即重新授权以补齐推荐权限? [y/N]: " opt_retry
-        if [[ "${opt_retry:-N}" =~ ^[Yy]$ ]]; then
-          continue
-        fi
+        [[ "${opt_retry:-N}" =~ ^[Yy]$ ]] && continue
       fi
     fi
 
     # 4. Identity match guard when refreshing a specific existing account
-    #    (Legacy v1 slot IDs without '@' are seamlessly upgraded to the newly discovered email identity.)
     local got_id=""
     got_id="$(account_store canonical-id "$new_email" "$mode")"
     if [[ -n "$expected_id" && "$expected_id" == *"@"* && "$got_id" != "$expected_id" ]]; then
@@ -936,91 +796,50 @@ _authenticate_and_save_account() {
         echo "  1) 丢弃本次授权，重新为 '${expected_id}' 授权"
         echo "  2) 改为按 '${got_id}' 登录/更新并切换至该账号"
         echo "  0) 取消并恢复原凭证"
+        local mis_opt=""
         read -r -p "请选择 [1]: " mis_opt
         case "${mis_opt:-1}" in
           1) continue ;;
           2)
-            # If switching away from an active managed session on ACTIVE_ACCOUNT, run release guard first!
             if [[ "$got_id" != "$ACTIVE_ACCOUNT" && "$MANAGED_SESSION" -eq 1 ]]; then
-              restore_oauth_swap_if_needed
               echo "${C_YELLOW}[提示] 当前存在运行中的托管实例，请先释放后再切换至 '${got_id}'。${C_RESET}"
-              rm -f "$backup_file" "$tmp_sess" "${tmp_sess}.lock" "$tmp_adc"
+              _abort_auth_attempt "$mode" "$backup_file" "$tmp_sess" "$tmp_adc" "0"
               return 1
             fi
             expected_id=""
             ;;
           *)
-            if [[ "$mode" == "oauth2" ]]; then
-              restore_oauth_swap_if_needed
-            fi
-            rm -f "$backup_file" "$tmp_sess" "${tmp_sess}.lock" "$tmp_adc"
-            refresh_colab_auth_status "" 0 || true
+            _abort_auth_attempt "$mode" "$backup_file" "$tmp_sess" "$tmp_adc" "1"
             return 1
             ;;
         esac
       else
         echo "${C_RED}[拒绝覆盖] 非交互刷新模式下账号身份不一致 (${got_id} != ${expected_id})，已中止并回滚。${C_RESET}" >&2
-        if [[ "$mode" == "oauth2" ]]; then
-          restore_oauth_swap_if_needed
-        fi
-        rm -f "$backup_file" "$tmp_sess" "${tmp_sess}.lock" "$tmp_adc"
-        refresh_colab_auth_status "" 0 || true
+        _abort_auth_attempt "$mode" "$backup_file" "$tmp_sess" "$tmp_adc" "1"
         return 1
       fi
     fi
 
     # 5. Deduplicated save into account store (use `--note=...` so notes starting with `-` work cleanly)
-    local save_out=""
-    local save_ok=0
+    local save_cmd=()
     if [[ "$mode" == "oauth2" ]]; then
-      if [[ -n "$note_arg" ]]; then
-        if save_out="$(account_store oauth-save-account "$ACCOUNTS_DIR" "$new_email" \
-          "--note=${note_arg}" \
-          "--scopes-csv=${all_scopes}" \
-          "--missing-req-csv=" \
-          "--missing-opt-csv=${missing_opt}")"; then
-          save_ok=1
-        fi
-      else
-        if save_out="$(account_store oauth-save-account "$ACCOUNTS_DIR" "$new_email" \
-          "--scopes-csv=${all_scopes}" \
-          "--missing-req-csv=" \
-          "--missing-opt-csv=${missing_opt}")"; then
-          save_ok=1
-        fi
-      fi
+      save_cmd=(oauth-save-account "$ACCOUNTS_DIR" "$new_email")
     else
-      if [[ -n "$note_arg" ]]; then
-        if save_out="$(account_store adc-save-account "$ACCOUNTS_DIR" "$new_email" "$tmp_adc" \
-          "--note=${note_arg}" \
-          "--scopes-csv=${all_scopes}" \
-          "--missing-req-csv=" \
-          "--missing-opt-csv=${missing_opt}")"; then
-          save_ok=1
-        fi
-      else
-        if save_out="$(account_store adc-save-account "$ACCOUNTS_DIR" "$new_email" "$tmp_adc" \
-          "--scopes-csv=${all_scopes}" \
-          "--missing-req-csv=" \
-          "--missing-opt-csv=${missing_opt}")"; then
-          save_ok=1
-        fi
-      fi
+      save_cmd=(adc-save-account "$ACCOUNTS_DIR" "$new_email" "$tmp_adc")
     fi
+    [[ -n "$note_arg" ]] && save_cmd+=("--note=${note_arg}")
+    save_cmd+=("--scopes-csv=${all_scopes}" "--missing-req-csv=" "--missing-opt-csv=${missing_opt}")
 
-    if [[ "$save_ok" -ne 1 ]]; then
+    local save_out=""
+    if ! save_out="$(account_store "${save_cmd[@]}")"; then
       echo "${C_RED}[失败] 写入本地账号库失败，正在恢复原账号状态...${C_RESET}"
-      if [[ "$mode" == "oauth2" ]]; then
-        restore_oauth_swap_if_needed
-      fi
-      rm -f "$backup_file" "$tmp_sess" "${tmp_sess}.lock" "$tmp_adc"
+      _abort_auth_attempt "$mode" "$backup_file" "$tmp_sess" "$tmp_adc" "0"
       return 1
     fi
 
-    local save_status saved_id storage_kind
+    local save_status="" saved_id="" storage_kind=""
     IFS=$'\t' read -r save_status saved_id storage_kind <<< "$save_out"
 
-    # Commit successful login: disarm swap rollback and clean temp files
     OAUTH_SWAP_ACTIVE=0
     OAUTH_SWAP_BACKUP_FILE=""
     OAUTH_SWAP_HAD_PREV=0
@@ -1060,9 +879,7 @@ do_login_account() {
   fi
 
   if [[ -n "$ACTIVE_ACCOUNT" || "$MANAGED_SESSION" -eq 1 ]]; then
-    if ! guard_release_before_account_change "登录新账号" "" "$auto_release_mode"; then
-      return 1
-    fi
+    guard_release_before_account_change "登录新账号" "" "$auto_release_mode" || return 1
   fi
 
   local mode="$mode_arg"
@@ -1071,6 +888,7 @@ do_login_account() {
     echo "选择登录方式:"
     echo "  1) Google OAuth 2.0 个人账号 (Free / Pro / Pro+ 推荐，令牌加密存于系统钥匙串)"
     echo "  2) GCP ADC 登录 (gcloud auth application-default login，自动附带完整 colaboratory 权限域)"
+    local m_opt=""
     read -r -p "请选择 [1]: " m_opt
     if [[ "${m_opt:-1}" == "2" ]]; then
       mode="adc"
@@ -1096,9 +914,7 @@ do_refresh_account() {
     return 1
   fi
 
-  local target_id=""
-  local target_mode="$COLAB_AUTH_MODE"
-
+  local target_id="" target_mode="$COLAB_AUTH_MODE"
   if [[ -n "$target_query" ]]; then
     if ! target_id="$(resolve_account_id "$target_query")"; then
       echo "${C_RED}[错误] 未找到账号 '${target_query}'。${C_RESET}"
@@ -1117,9 +933,7 @@ do_refresh_account() {
   if [[ "$target_id" != "$ACTIVE_ACCOUNT" && ( -n "$ACTIVE_ACCOUNT" || "$MANAGED_SESSION" -eq 1 ) ]]; then
     local gmode="prompt"
     [[ "$interactive_retry" != "1" ]] && gmode="release"
-    if ! guard_release_before_account_change "刷新账号 '${target_id}' 凭证" "" "$gmode"; then
-      return 1
-    fi
+    guard_release_before_account_change "刷新账号 '${target_id}' 凭证" "" "$gmode" || return 1
   fi
 
   echo "${C_CYAN}[原地刷新] 正在重新授权账号 '${target_id}' (${target_mode})，原有 sessions.json 与备注将完整保留...${C_RESET}"
@@ -1133,9 +947,7 @@ do_edit_account_note() {
   if [[ -z "$target_query" ]]; then
     echo ""
     echo "${C_BOLD}当前已登录账号列表:${C_RESET}"
-    if ! print_saved_accounts_table; then
-      return 1
-    fi
+    print_saved_accounts_table || return 1
     read -r -p "输入要编辑备注的账号 ID (如 alice@gmail.com，回车取消): " target_query
     [[ -z "$target_query" ]] && return 1
   fi
@@ -1154,9 +966,7 @@ do_edit_account_note() {
   fi
 
   account_store meta-set "$ACCOUNTS_DIR" "$target_id" "--note=${new_note}"
-  if [[ "$target_id" == "$ACTIVE_ACCOUNT" ]]; then
-    AUTH_NOTE="$new_note"
-  fi
+  [[ "$target_id" == "$ACTIVE_ACCOUNT" ]] && AUTH_NOTE="$new_note"
   echo "${C_GREEN}[已更新] 账号 '${target_id}' 备注已设为 '${new_note:-"(空)"}'。${C_RESET}"
   return 0
 }
@@ -1173,9 +983,7 @@ do_switch_account() {
   if [[ -z "$target_query" ]]; then
     echo ""
     echo "${C_BOLD}已登录账号列表:${C_RESET}"
-    if ! print_saved_accounts_table; then
-      return 1
-    fi
+    print_saved_accounts_table || return 1
     read -r -p "输入要切换的账号 ID / 邮箱 (回车取消): " target_query
     [[ -z "$target_query" ]] && return 1
   fi
@@ -1186,15 +994,13 @@ do_switch_account() {
     return 1
   fi
 
-  local target_mode target_email target_note
-  target_mode="$(account_store meta-get "$ACCOUNTS_DIR" "$target_id" auth_mode 2>/dev/null || echo "oauth2")"
-  target_email="$(account_store meta-get "$ACCOUNTS_DIR" "$target_id" email 2>/dev/null || true)"
-  target_note="$(account_store meta-get "$ACCOUNTS_DIR" "$target_id" note 2>/dev/null || true)"
+  local target_row="" target_mode="" target_email="" target_note=""
+  target_row="$(account_store meta-fields "$ACCOUNTS_DIR" "$target_id" auth_mode email note 2>/dev/null || true)"
+  IFS="$FIELD_SEP" read -r target_mode target_email target_note <<< "$target_row"
+  target_mode="${target_mode:-oauth2}"
 
   if [[ "$target_id" == "$ACTIVE_ACCOUNT" ]]; then
-    if [[ "$target_mode" == "oauth2" ]]; then
-      account_store oauth-activate-account "$ACCOUNTS_DIR" "$target_id" >/dev/null 2>&1 || true
-    fi
+    [[ "$target_mode" == "oauth2" ]] && { account_store oauth-activate-account "$ACCOUNTS_DIR" "$target_id" >/dev/null 2>&1 || true; }
     COLAB_AUTH_MODE="$target_mode"
     AUTO_ADOPT_EXTERNAL="1"
     save_config
@@ -1203,10 +1009,7 @@ do_switch_account() {
     return 0
   fi
 
-  if ! guard_release_before_account_change "切换至账号 '${target_id}'" "" "$auto_release_mode"; then
-    return 1
-  fi
-
+  guard_release_before_account_change "切换至账号 '${target_id}'" "" "$auto_release_mode" || return 1
   sync_active_oauth_to_profile || true
 
   if [[ "$target_mode" == "oauth2" ]]; then
@@ -1218,11 +1021,9 @@ do_switch_account() {
     if [[ "$act_store" == "legacy" ]]; then
       echo "${C_YELLOW}[提示] 当前环境无可用系统钥匙串，已回退写入 0600 权限 token.json。${C_RESET}"
     fi
-  else
-    if ! colab_adc_credentials_path "$target_id" >/dev/null 2>&1; then
-      echo "${C_RED}[失败] 账号 '${target_id}' 缺少本地 ADC 凭证文件 (adc.json)，请运行 'colabd auth refresh ${target_id}'。${C_RESET}"
-      return 1
-    fi
+  elif ! colab_adc_credentials_path "$target_id" >/dev/null 2>&1; then
+    echo "${C_RED}[失败] 账号 '${target_id}' 缺少本地 ADC 凭证文件 (adc.json)，请运行 'colabd auth refresh ${target_id}'。${C_RESET}"
+    return 1
   fi
 
   ACTIVE_ACCOUNT="$target_id"
@@ -1237,14 +1038,12 @@ do_switch_account() {
     return 0
   elif [[ "$AUTH_STATE" == "insufficient_scope" ]]; then
     echo "${C_RED}[已切换但权限域缺失] ${AUTH_DETAIL}${C_RESET}"
-    return 1
   elif [[ "$AUTH_STATE" == "timeout" ]]; then
     echo "${C_YELLOW}[已切换但探测超时] 账号 '${ACTIVE_ACCOUNT}' 本地凭证已激活，但远端校验超时 (${AUTH_DETAIL})；请稍后执行 'colabd auth whoami' 确认。${C_RESET}"
-    return 1
   else
     echo "${C_YELLOW}[已切换但令牌失效] 账号 '${ACTIVE_ACCOUNT}' 校验未通过 (${AUTH_DETAIL})，请运行 'colabd auth refresh ${ACTIVE_ACCOUNT}'。${C_RESET}"
-    return 1
   fi
+  return 1
 }
 
 # Unified, safe account removal (hard-gated against running daemons & unverified/failed runtime stops)
@@ -1259,9 +1058,7 @@ do_remove_account() {
   if [[ -z "$target_query" ]]; then
     echo ""
     echo "${C_BOLD}已登录账号列表:${C_RESET}"
-    if ! print_saved_accounts_table; then
-      return 1
-    fi
+    print_saved_accounts_table || return 1
     read -r -p "输入要移除的完整账号 ID / 邮箱 (回车取消): " target_query
     [[ -z "$target_query" ]] && return 1
   fi
@@ -1272,7 +1069,6 @@ do_remove_account() {
     return 1
   fi
 
-  # Rule 1: Hard block if target account owns a live running colabd daemon/tunnel
   if is_bg_running && [[ "$ACTIVE_SESSION_HAS_OWNER" -eq 1 && "$ACTIVE_SESSION_ACCOUNT" == "$target_id" ]]; then
     echo ""
     echo "${C_RED}[禁止移除] 账号 '${target_id}' 当前正运行着本地推理守护进程与隧道 (会话: ${ACTIVE_SESSION_NAME:-$SESSION_NAME})！${C_RESET}"
@@ -1280,26 +1076,20 @@ do_remove_account() {
     return 1
   fi
 
-  local target_mode target_note
-  target_mode="$(account_store meta-get "$ACCOUNTS_DIR" "$target_id" auth_mode 2>/dev/null || echo "oauth2")"
-  target_note="$(account_store meta-get "$ACCOUNTS_DIR" "$target_id" note 2>/dev/null || true)"
+  local target_row="" target_mode="" target_note=""
+  target_row="$(account_store meta-fields "$ACCOUNTS_DIR" "$target_id" auth_mode note 2>/dev/null || true)"
+  IFS="$FIELD_SEP" read -r target_mode target_note <<< "$target_row"
+  target_mode="${target_mode:-oauth2}"
 
-  # Rule 2 & 3: Pre-flight inspect & Fail-Closed hard release gate
-  if ! guard_hard_release_before_delete "$target_id" "$target_mode" "$target_note" "$auto_release_mode" "$force_unverified"; then
-    return 1
-  fi
+  guard_hard_release_before_delete "$target_id" "$target_mode" "$target_note" "$auto_release_mode" "$force_unverified" || return 1
 
-  # Rule 4: Clear active creds if removing the currently active account, then delete account cleanly
   local was_active=0
   if [[ "$target_id" == "$ACTIVE_ACCOUNT" ]]; then
     was_active=1
-    if [[ "$target_mode" == "oauth2" && "$revoke_remote" == "1" ]]; then
-      account_store oauth-clear-active --revoke >/dev/null 2>&1 || true
-    else
-      # Always clear the active google-colab-cli OAuth2 working slot on active-account logout/remove
-      # so a stale OAuth2 token cannot unexpectedly resurrect when COLAB_AUTH_MODE resets to oauth2.
-      account_store oauth-clear-active >/dev/null 2>&1 || true
-    fi
+    local clear_args=(oauth-clear-active)
+    [[ "$target_mode" == "oauth2" && "$revoke_remote" == "1" ]] && clear_args+=(--revoke)
+    account_store "${clear_args[@]}" >/dev/null 2>&1 || true
+
     ACTIVE_ACCOUNT=""
     AUTO_ADOPT_EXTERNAL="0"
     COLAB_AUTH_MODE="oauth2"
@@ -1312,17 +1102,14 @@ do_remove_account() {
     save_config
   fi
 
-  if [[ "$revoke_remote" == "1" ]]; then
-    account_store delete-account "$ACCOUNTS_DIR" "$target_id" --revoke
-  else
-    account_store delete-account "$ACCOUNTS_DIR" "$target_id"
-  fi
+  local del_args=(delete-account "$ACCOUNTS_DIR" "$target_id")
+  [[ "$revoke_remote" == "1" ]] && del_args+=(--revoke)
+  account_store "${del_args[@]}"
   echo "${C_GREEN}[已移除] 账号 '${target_id}' 及其本地钥匙串 / ADC 凭证与会话记录已安全清除。${C_RESET}"
   if [[ "$target_mode" == "adc" ]]; then
     echo "${C_DIM}[说明] 宿主机全局 gcloud ADC 文件未做改动（以防影响其他 GCP 工具），colabd 也不会自动重新导入它。${C_RESET}"
   fi
 
-  # Post-delete convergence: guide switching if removing active account and other accounts remain
   if [[ "$was_active" -eq 1 ]]; then
     local remaining=""
     remaining="$(account_store list "$ACCOUNTS_DIR" 2>/dev/null || true)"
@@ -1331,10 +1118,9 @@ do_remove_account() {
         echo ""
         echo "${C_CYAN}[提示] 本地仍有其他已登录账号，是否立即切换激活其中一个?${C_RESET}"
         print_saved_accounts_table || true
+        local next_q=""
         read -r -p "输入要激活的账号 ID / 邮箱 (直接回车保持未登录): " next_q
-        if [[ -n "$next_q" ]]; then
-          do_switch_account "$next_q" "prompt" || true
-        fi
+        [[ -n "$next_q" ]] && { do_switch_account "$next_q" "prompt" || true; }
       else
         echo "${C_DIM}[提示] 本地仍有其他账号，可执行 'colabd switch <账号ID>' 立即激活。${C_RESET}"
       fi
@@ -1359,18 +1145,13 @@ do_logout_current_account() {
     return 0
   fi
 
-  if ! guard_hard_release_before_delete "" "$COLAB_AUTH_MODE" "" "$auto_release_mode" "$force_unverified"; then
-    return 1
-  fi
+  guard_hard_release_before_delete "" "$COLAB_AUTH_MODE" "" "$auto_release_mode" "$force_unverified" || return 1
 
-  if [[ "$COLAB_AUTH_MODE" == "oauth2" && "$revoke_remote" == "1" ]]; then
-    account_store oauth-clear-active --revoke >/dev/null 2>&1 || true
-  else
-    account_store oauth-clear-active >/dev/null 2>&1 || true
-    if [[ "$COLAB_AUTH_MODE" == "adc" ]]; then
-      # Never delete arbitrary $GOOGLE_APPLICATION_CREDENTIALS or unconditionally revoke host gcloud ADC!
-      echo "${C_DIM}[说明] 已解除 colabd 对外部 ADC 的绑定；宿主机全局 gcloud ADC 与 GOOGLE_APPLICATION_CREDENTIALS 文件保持原样未被改动。${C_RESET}"
-    fi
+  local clear_args=(oauth-clear-active)
+  [[ "$COLAB_AUTH_MODE" == "oauth2" && "$revoke_remote" == "1" ]] && clear_args+=(--revoke)
+  account_store "${clear_args[@]}" >/dev/null 2>&1 || true
+  if [[ "$COLAB_AUTH_MODE" == "adc" ]]; then
+    echo "${C_DIM}[说明] 已解除 colabd 对外部 ADC 的绑定；宿主机全局 gcloud ADC 与 GOOGLE_APPLICATION_CREDENTIALS 文件保持原样未被改动。${C_RESET}"
   fi
   account_store sessions-clear "$(colab_session_config_path "")" >/dev/null 2>&1 || true
 
@@ -1387,6 +1168,18 @@ do_logout_current_account() {
   return 0
 }
 
+_prompt_enable_auto_gcp_auth() {
+  echo "${C_DIM}[说明] 纯本地模式 (local_nvme) 无需开启此开关；云盘扩容模式也会按需自动静默注入凭证。${C_RESET}"
+  echo "${C_DIM}       开启 AUTO_GCP_AUTH=1 会写入本地配置并在每次新开实例时都尝试注入 GCP/Drive 凭证（若本地账号未含完整 drive 权限将弹出交互式验证）。${C_RESET}"
+  local auto_yn=""
+  read -r -p "是否永久开启【每次启动实例时自动执行 colab auth】开关 (AUTO_GCP_AUTH=1)? [y/N]: " auto_yn
+  if [[ "${auto_yn:-N}" =~ ^[Yy]$ ]]; then
+    AUTO_GCP_AUTH="1"
+    save_config
+    echo "${C_GREEN}[已开启] 后续启动实例时将自动注入远端 GCP / Drive 凭证。${C_RESET}"
+  fi
+}
+
 do_remote_gcp_auth() {
   if ! resolve_colab_bin >/dev/null 2>&1; then
     echo "${C_RED}[错误] 本机尚未初始化独立 uv 运行环境或未安装 google-colab-cli。${C_RESET}"
@@ -1394,28 +1187,14 @@ do_remote_gcp_auth() {
   fi
   if is_bg_running; then
     echo "${C_YELLOW}[提示] 当前远端 Jupyter 内核正被推理守护进程占用，无法在运行中并发执行 colab auth。${C_RESET}"
-    echo "${C_DIM}[说明] 纯本地模式 (local_nvme) 无需开启此开关；云盘扩容模式也会按需自动静默注入凭证。${C_RESET}"
-    echo "${C_DIM}       开启 AUTO_GCP_AUTH=1 会写入本地配置并在每次新开实例时都尝试注入 GCP/Drive 凭证（若本地账号未含完整 drive 权限将弹出交互式验证）。${C_RESET}"
-    read -r -p "是否永久开启【每次启动实例时自动执行 colab auth】开关 (AUTO_GCP_AUTH=1)? [y/N]: " auto_yn
-    if [[ "${auto_yn:-N}" =~ ^[Yy]$ ]]; then
-      AUTO_GCP_AUTH="1"
-      save_config
-      echo "${C_GREEN}[已开启] 后续启动实例时将自动注入远端 GCP / Drive 凭证。${C_RESET}"
-    fi
+    _prompt_enable_auto_gcp_auth
     return 0
   fi
 
   local target="${ACTIVE_SESSION_NAME:-$SESSION_NAME}"
   if ! colab_session_is_active "$COLAB_AUTH_MODE" "$ACTIVE_ACCOUNT" "$target"; then
     echo "${C_YELLOW}[提示] 当前会话 '${target}' 尚未运行，无法立即向远端 VM 注入凭证。${C_RESET}"
-    echo "${C_DIM}[说明] 纯本地模式 (local_nvme) 无需开启此开关；云盘扩容模式也会按需自动静默注入凭证。${C_RESET}"
-    echo "${C_DIM}       开启 AUTO_GCP_AUTH=1 会写入本地配置并在每次新开实例时都尝试注入 GCP/Drive 凭证（若本地账号未含完整 drive 权限将弹出交互式验证）。${C_RESET}"
-    read -r -p "是否永久开启【每次启动实例时自动执行 colab auth】开关 (AUTO_GCP_AUTH=1)? [y/N]: " auto_yn
-    if [[ "${auto_yn:-N}" =~ ^[Yy]$ ]]; then
-      AUTO_GCP_AUTH="1"
-      save_config
-      echo "${C_GREEN}[已开启] 后续启动实例时将自动注入远端 GCP / Drive 凭证。${C_RESET}"
-    fi
+    _prompt_enable_auto_gcp_auth
     return 0
   fi
 
@@ -1445,10 +1224,9 @@ do_install_or_update_cli() {
 ensure_cli_and_authenticated() {
   if ! resolve_colab_bin >/dev/null 2>&1; then
     echo "${C_YELLOW}[未初始化环境] 本机未检测到 colabd 独立 uv 运行环境或外部 'colab' 命令。${C_RESET}"
+    local inst_yn=""
     read -r -p "是否立即自动创建独立 uv (Python ${COLABD_PYTHON_VERSION}) 虚拟环境并安装 google-colab-cli? [Y/n]: " inst_yn
-    if [[ "${inst_yn:-Y}" =~ ^[Nn]$ ]]; then
-      return 1
-    fi
+    [[ "${inst_yn:-Y}" =~ ^[Nn]$ ]] && return 1
     do_install_or_update_cli || return 1
     resolve_colab_bin >/dev/null 2>&1 || return 1
   fi
@@ -1462,9 +1240,7 @@ ensure_cli_and_authenticated() {
       echo ""
       echo "${C_YELLOW}[认证探测超时] ${AUTH_DETAIL}${C_RESET}"
       echo "${C_CYAN}[自动重试] 正在以更长超时 (${retry_timeout}s) 等待 OAuth 令牌刷新并复检...${C_RESET}"
-      if refresh_colab_auth_status "$retry_timeout" 0; then
-        return 0
-      fi
+      refresh_colab_auth_status "$retry_timeout" 0 && return 0
       if [[ "$AUTH_STATE" == "timeout" ]]; then
         echo "${C_YELLOW}[探测仍超时] ${AUTH_DETAIL}${C_RESET}"
         echo "  本地凭证仍在，无需重复登录；可能是网络或代理响应较慢。"
@@ -1472,13 +1248,11 @@ ensure_cli_and_authenticated() {
         echo "  2) 再次重试认证状态探测"
         echo "  3) 重新登录 / 切换账号"
         echo "  0) 取消并返回主菜单"
+        local timeout_choice=""
         read -r -p "请选择 [1]: " timeout_choice
         case "${timeout_choice:-1}" in
           1) return 0 ;;
-          2)
-            refresh_colab_auth_status "$retry_timeout" 0 && return 0
-            return 1
-            ;;
+          2) refresh_colab_auth_status "$retry_timeout" 0 && return 0; return 1 ;;
           3) ;;
           *) return 1 ;;
         esac
@@ -1488,6 +1262,7 @@ ensure_cli_and_authenticated() {
     echo ""
     if [[ "$AUTH_STATE" == "insufficient_scope" ]]; then
       echo "${C_RED}[权限域不足] ${AUTH_DETAIL}${C_RESET}"
+      local ref_yn=""
       read -r -p "是否立即重新授权以补齐必需权限域 (auth refresh)? [Y/n]: " ref_yn
       if [[ ! "${ref_yn:-Y}" =~ ^[Nn]$ ]]; then
         do_refresh_account "" "1" || return 1
@@ -1498,15 +1273,12 @@ ensure_cli_and_authenticated() {
 
     echo "${C_YELLOW}[需要登录] 当前尚未登录 Google Colab (${AUTH_DETAIL})。${C_RESET}"
     local has_accounts=0
-    if [[ -n "$(account_store list "$ACCOUNTS_DIR" 2>/dev/null || true)" ]]; then
-      has_accounts=1
-    fi
+    [[ -n "$(account_store list "$ACCOUNTS_DIR" 2>/dev/null || true)" ]] && has_accounts=1
     echo "  1) 登录 Google OAuth 2.0 账号 (推荐)"
     echo "  2) 登录 GCP ADC 账号 (gcloud auth application-default login)"
-    if [[ "$has_accounts" -eq 1 ]]; then
-      echo "  3) 从已登录账号列表中切换激活"
-    fi
+    [[ "$has_accounts" -eq 1 ]] && echo "  3) 从已登录账号列表中切换激活"
     echo "  0) 取消并返回主菜单"
+    local auth_choice=""
     read -r -p "请选择 [1]: " auth_choice
     case "${auth_choice:-1}" in
       1) do_login_account "oauth2" "" "prompt" || return 1 ;;

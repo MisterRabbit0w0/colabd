@@ -5,17 +5,13 @@ colabd remote VM Google / Drive OAuth, silent ADC provisioning, and rclone Drive
 Capabilities:
   1. Fixes upstream google-colab-cli v0.8.0's broken `colab auth` stdin_hook
      (which dumps a raw Jupyter `input_request` dict and hangs without sending `input_reply`).
-  2. Verifies REAL full Google Drive scope (`https://www.googleapis.com/auth/drive`) on VM
-     credentials instead of relying on `google.auth.default(scopes=...)` (which ignores
-     `scopes` for user credentials and causes false positives).
+  2. Verifies REAL full Google Drive scope (`https://www.googleapis.com/auth/drive`) & API access
+     on VM credentials (catching HTTP 403 quota-project blocks without false positives).
   3. Silently provisions stripped minimal `authorized_user` ADC credentials from the user's
-     single local CLI login (OAuth2 keyring or ADC) onto the remote VM without leaking
-     `refresh_token` into unredacted `colab-cli/history/*.jsonl` or IPython `history.sqlite`,
-     persisting across Jupyter kernel restarts.
-  4. Silently mounts Google Drive at `/content/drive/MyDrive` via `rclone mount` using the
-     provisioned OAuth credentials (bypassing interactive `colab drivemount` / `dfs_ephemeral`).
-  5. Always shuts down its ephemeral remote Jupyter kernel on exit (`shutdown_kernel=True`)
-     so zero idle kernels are leaked on the Colab VM.
+     single local CLI login onto the remote VM without leaking `refresh_token` into
+     `colab-cli/history/*.jsonl` or IPython `history.sqlite`.
+  4. Silently mounts Google Drive at `/content/drive/MyDrive` via `rclone mount`.
+  5. Always shuts down its ephemeral remote Jupyter kernel on exit (`shutdown_kernel=True`).
 """
 
 from __future__ import annotations
@@ -44,7 +40,7 @@ DEFAULT_TIMEOUT_SEC = 600.0
 DEFAULT_MOUNT_TIMEOUT_SEC = 180.0
 OAUTH_URL_RE = re.compile(r"https://[^\s'\"<>]+")
 
-DRIVE_FULL_SCOPE = "https://www.googleapis.com/auth/drive"
+DRIVE_FULL_SCOPE = account_store.SCOPE_DRIVE_FULL
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -52,24 +48,73 @@ EXIT_LOCAL_DRIVE_SCOPE_MISSING = 3
 EXIT_LOCAL_CREDS_UNAVAILABLE = 4
 EXIT_DRIVE_QUOTA_PROJECT_REQUIRED = 5
 
-_REMOTE_CHECK_TEMPLATE = r"""
-import json
-import os
-import shutil
-import subprocess
-import sys
-import urllib.error
-import urllib.parse
-import urllib.request
-from pathlib import Path
+# ------------------------------------------------------------------------------
+# Shared self-contained Python snippets executed inside remote Colab Jupyter VMs
+# ------------------------------------------------------------------------------
 
+_REMOTE_WRITE_PRIVATE_SNIPPET = r"""
+def _colabd_write_private(dst: Path, content, prefix: str = ".colabd.") -> None:
+    raw = content.encode("utf-8") if isinstance(content, str) else content
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(dst.parent, 0o700)
+    except OSError:
+        pass
+    fd, tmp_name = tempfile.mkstemp(prefix=prefix, dir=str(dst.parent))
+    try:
+        os.chmod(tmp_name, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, dst)
+        os.chmod(dst, 0o600)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+"""
+
+_REMOTE_DRIVE_OAUTH_SNIPPET = r"""
 _DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
 _DEFAULT_TOKEN_URI = "https://oauth2.googleapis.com/token"
 _DEFAULT_TOKENINFO_URL = "https://oauth2.googleapis.com/tokeninfo"
 _DEFAULT_DRIVE_API_BASE = "https://www.googleapis.com/drive/v3"
-_DEFAULT_QUOTA_PROJECT = __COLABD_DEFAULT_QUOTA_PROJECT__
+_QUOTA_ERR_MARKERS = (
+    "quota project",
+    "has not been used in project",
+    "accessnotconfigured",
+    "service_disabled",
+    "x-goog-user-project",
+)
 
-def _colabd_token_has_drive_scope(access_token):
+def _colabd_resolve_qp(fallback_qp: str = "") -> str:
+    return (
+        os.environ.get("COLABD_DRIVE_QUOTA_PROJECT", "").strip()
+        or os.environ.get("GOOGLE_CLOUD_QUOTA_PROJECT", "").strip()
+        or _DEFAULT_QUOTA_PROJECT
+        or str(fallback_qp or "").strip()
+    )
+
+def _colabd_iter_vm_adc_candidates():
+    raw_cands = []
+    env_adc = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+    if env_adc:
+        raw_cands.append(Path(os.path.expanduser(env_adc)))
+    vm_adc = os.environ.get("COLABD_VM_ADC_FILE", "/content/.config/application_default_credentials.json").strip()
+    if vm_adc:
+        raw_cands.append(Path(os.path.expanduser(vm_adc)))
+    raw_cands.append(Path.home() / ".config" / "gcloud" / "application_default_credentials.json")
+    seen = set()
+    for cand in raw_cands:
+        key = str(cand)
+        if key not in seen:
+            seen.add(key)
+            yield cand
+
+def _colabd_token_has_drive_scope(access_token: str) -> bool:
     if not access_token:
         return False
     base = (os.environ.get("COLABD_TOKENINFO_URL") or _DEFAULT_TOKENINFO_URL).rstrip("?")
@@ -78,14 +123,11 @@ def _colabd_token_has_drive_scope(access_token):
         req = urllib.request.Request(f"{base}?{qs}", method="GET")
         with urllib.request.urlopen(req, timeout=10) as resp:
             info = json.loads(resp.read().decode("utf-8", errors="replace"))
-        if isinstance(info, dict):
-            scopes = set(str(info.get("scope") or "").split())
-            return _DRIVE_SCOPE in scopes
+        return isinstance(info, dict) and _DRIVE_SCOPE in set(str(info.get("scope") or "").split())
     except Exception:
         return False
-    return False
 
-def _colabd_probe_drive_api(access_token, quota_project_id=""):
+def _colabd_probe_drive_api(access_token: str, quota_project_id: str = "") -> str:
     if not access_token:
         return "missing"
     if os.environ.get("COLABD_SKIP_DRIVE_API_PROBE") == "1":
@@ -98,50 +140,42 @@ def _colabd_probe_drive_api(access_token, quota_project_id=""):
     req = urllib.request.Request(f"{base}/about?fields=user", headers=headers, method="GET")
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
-            if 200 <= getattr(resp, "status", 200) < 300:
-                return "ok"
-            return "error"
+            return "ok" if 200 <= getattr(resp, "status", 200) < 300 else "error"
     except urllib.error.HTTPError as exc:
         try:
             body = exc.read().decode("utf-8", errors="replace").lower()
         except Exception:
             body = ""
-        if exc.code == 403 and any(
-            m in body for m in ("quota project", "has not been used in project", "accessnotconfigured", "service_disabled", "x-goog-user-project")
-        ):
+        if exc.code == 403 and any(m in body for m in _QUOTA_ERR_MARKERS):
             return "quota_project_required"
-        return "error"
+        return f"drive_api_http_{exc.code}"
     except Exception:
         return "error"
 
-def _colabd_check_authorized_user_file(cand):
+def _colabd_refresh_adc_file(cand: Path):
     if not cand or not cand.is_file():
-        return "missing"
+        return "missing", None
     try:
         raw = json.loads(cand.read_text(encoding="utf-8"))
     except Exception:
-        return "missing"
+        return "missing", None
     if not isinstance(raw, dict):
-        return "missing"
+        return "missing", None
     ctype = str(raw.get("type") or "").strip()
     if ctype and ctype != "authorized_user":
-        return "missing"
+        return "missing", None
     client_id = str(raw.get("client_id") or "").strip()
     client_secret = str(raw.get("client_secret") or "").strip()
     refresh_token = str(raw.get("refresh_token") or "").strip()
     if not (client_id and client_secret and refresh_token):
-        return "missing"
+        return "missing", None
+
     token_uri = (
         os.environ.get("COLABD_TOKEN_URI", "").strip()
         or str(raw.get("token_uri") or "").strip()
         or _DEFAULT_TOKEN_URI
     )
-    quota_project_id = (
-        os.environ.get("COLABD_DRIVE_QUOTA_PROJECT", "").strip()
-        or os.environ.get("GOOGLE_CLOUD_QUOTA_PROJECT", "").strip()
-        or _DEFAULT_QUOTA_PROJECT
-        or str(raw.get("quota_project_id") or "").strip()
-    )
+    quota_project_id = _colabd_resolve_qp(str(raw.get("quota_project_id") or ""))
     form = urllib.parse.urlencode(
         {
             "grant_type": "refresh_token",
@@ -159,51 +193,41 @@ def _colabd_check_authorized_user_file(cand):
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            tok_data = json.loads(resp.read().decode("utf-8", errors="replace"))
     except Exception:
-        return "missing"
-    if not isinstance(data, dict) or not data.get("access_token"):
-        return "missing"
-    tok = str(data["access_token"])
-    granted = set(str(data.get("scope") or "").split())
+        return "missing", None
+    if not isinstance(tok_data, dict) or not tok_data.get("access_token"):
+        return "missing", None
+    tok = str(tok_data["access_token"]).strip()
+    granted = set(str(tok_data.get("scope") or "").split())
     if _DRIVE_SCOPE not in granted and not _colabd_token_has_drive_scope(tok):
-        return "missing"
-    return _colabd_probe_drive_api(tok, quota_project_id=quota_project_id)
+        return "missing_drive_scope", None
+    probe_st = _colabd_probe_drive_api(tok, quota_project_id=quota_project_id)
+    if probe_st != "ok":
+        return probe_st, None
+    try:
+        expires_in = int(tok_data.get("expires_in") or 3500)
+    except (TypeError, ValueError):
+        expires_in = 3500
+    return "ok", (client_id, client_secret, refresh_token, tok, expires_in, quota_project_id)
+"""
 
+_REMOTE_CHECK_BODY = r"""
 def _colabd_check_vm_drive_auth():
     saw_quota_err = False
-    # 1. Explicit authorized_user ADC files on disk (strips downgraded token/expiry/scopes)
-    env_adc = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
-    vm_adc = os.environ.get("COLABD_VM_ADC_FILE", "/content/.config/application_default_credentials.json").strip()
-    candidates = []
-    if env_adc:
-        candidates.append(Path(os.path.expanduser(env_adc)))
-    if vm_adc:
-        candidates.append(Path(os.path.expanduser(vm_adc)))
-    candidates.append(Path.home() / ".config" / "gcloud" / "application_default_credentials.json")
-
-    seen = set()
-    for cand in candidates:
-        key = str(cand)
-        if key in seen:
-            continue
-        seen.add(key)
-        st = _colabd_check_authorized_user_file(cand)
+    for cand in _colabd_iter_vm_adc_candidates():
+        st, _info = _colabd_refresh_adc_file(cand)
         if st == "ok":
             print("COLABD_VM_DRIVE_AUTH_OK")
             return
         if st == "quota_project_required":
             saw_quota_err = True
 
-    # 2. Standard ADC chain (service accounts / metadata server / non-user creds) — MUST verify real drive scope & API!
     try:
         import google.auth
         from google.auth.transport.requests import Request
         os.environ.setdefault("GCE_METADATA_TIMEOUT", "1")
-        _orig_gce = None
-        _meta_mod = None
-        _orig_proj = None
-        _csdk_mod = None
+        _orig_gce = _meta_mod = _orig_proj = _csdk_mod = None
         if sys.platform != "linux" and not os.environ.get("GCE_METADATA_HOST"):
             try:
                 from google.auth.compute_engine import _metadata as _meta_mod
@@ -229,12 +253,7 @@ def _colabd_check_vm_drive_auth():
         if not creds.valid or not creds.token:
             creds.refresh(Request())
         granted = set(getattr(creds, "granted_scopes", None) or [])
-        qp = (
-            os.environ.get("COLABD_DRIVE_QUOTA_PROJECT", "").strip()
-            or os.environ.get("GOOGLE_CLOUD_QUOTA_PROJECT", "").strip()
-            or _DEFAULT_QUOTA_PROJECT
-            or str(getattr(creds, "quota_project_id", "") or "").strip()
-        )
+        qp = _colabd_resolve_qp(str(getattr(creds, "quota_project_id", "") or ""))
         if creds.token and (_DRIVE_SCOPE in granted or _colabd_token_has_drive_scope(str(creds.token))):
             st = _colabd_probe_drive_api(str(creds.token), quota_project_id=qp)
             if st == "ok":
@@ -245,7 +264,6 @@ def _colabd_check_vm_drive_auth():
     except Exception:
         pass
 
-    # 3. gcloud CLI fallback — MUST verify real drive scope via tokeninfo & Drive API!
     if os.environ.get("COLABD_DISABLE_GCLOUD_TOKEN_FALLBACK") != "1" and shutil.which("gcloud"):
         try:
             tok = subprocess.check_output(
@@ -254,11 +272,7 @@ def _colabd_check_vm_drive_auth():
                 text=True,
                 timeout=15,
             ).strip()
-            qp = (
-                os.environ.get("COLABD_DRIVE_QUOTA_PROJECT", "").strip()
-                or os.environ.get("GOOGLE_CLOUD_QUOTA_PROJECT", "").strip()
-                or _DEFAULT_QUOTA_PROJECT
-            )
+            qp = _colabd_resolve_qp("")
             if tok and _colabd_token_has_drive_scope(tok):
                 st = _colabd_probe_drive_api(tok, quota_project_id=qp)
                 if st == "ok":
@@ -269,184 +283,19 @@ def _colabd_check_vm_drive_auth():
         except Exception:
             pass
 
-    if saw_quota_err:
-        print("COLABD_VM_DRIVE_AUTH_QUOTA_PROJECT_REQUIRED")
-    else:
-        print("COLABD_VM_DRIVE_AUTH_MISSING")
+    print("COLABD_VM_DRIVE_AUTH_QUOTA_PROJECT_REQUIRED" if saw_quota_err else "COLABD_VM_DRIVE_AUTH_MISSING")
 
 _colabd_check_vm_drive_auth()
 """
 
-
-def _sanitize_quota_project(quota_project_id: Any) -> str:
-    return str(quota_project_id or "").replace("\r", "").replace("\n", "").strip()
-
-
-def build_remote_check_code(quota_project_id: str = "") -> str:
-    """Build remote VM script verifying real full Drive scope & Drive API access."""
-    qp = _sanitize_quota_project(quota_project_id)
-    return _REMOTE_CHECK_TEMPLATE.replace("__COLABD_DEFAULT_QUOTA_PROJECT__", repr(qp), 1)
-
-
-REMOTE_CHECK_CODE = build_remote_check_code()
-
-REMOTE_AUTH_CODE = (
-    "import os\n"
-    "os.environ['USE_AUTH_EPHEM'] = '0'\n"
-    "from google.colab import auth\n"
-    "auth.authenticate_user()\n"
-)
-
-
-def _build_remote_install_from_stage_code(stage_abs_path: str, stage_rel_path: str = "") -> str:
-    """Build secret-free remote code that installs a staged ADC file to persistent 0600 paths."""
-    return (
-        "import json, os, tempfile\n"
-        "from pathlib import Path\n"
-        f"_stage_cands = [Path({stage_abs_path!r})]\n"
-        + (f"_stage_cands.append(Path.cwd() / {stage_rel_path!r})\n" if stage_rel_path else "")
-        + "_stage = next((p for p in _stage_cands if p.is_file()), _stage_cands[0])\n"
-        "def _write_private(dst: Path, raw: bytes) -> None:\n"
-        "    dst.parent.mkdir(parents=True, exist_ok=True)\n"
-        "    try:\n"
-        "        os.chmod(dst.parent, 0o700)\n"
-        "    except OSError:\n"
-        "        pass\n"
-        "    fd, tmp_name = tempfile.mkstemp(prefix='.adc.', dir=str(dst.parent))\n"
-        "    try:\n"
-        "        os.chmod(tmp_name, 0o600)\n"
-        "        with os.fdopen(fd, 'wb') as fh:\n"
-        "            fh.write(raw)\n"
-        "            fh.flush()\n"
-        "            os.fsync(fh.fileno())\n"
-        "        os.replace(tmp_name, dst)\n"
-        "        os.chmod(dst, 0o600)\n"
-        "    except BaseException:\n"
-        "        try:\n"
-        "            os.unlink(tmp_name)\n"
-        "        except OSError:\n"
-        "            pass\n"
-        "        raise\n"
-        "try:\n"
-        "    _raw = _stage.read_bytes()\n"
-        "    _parsed = json.loads(_raw.decode('utf-8'))\n"
-        "    assert isinstance(_parsed, dict) and _parsed.get('refresh_token')\n"
-        "    _vm_adc = Path(os.environ.get('COLABD_VM_ADC_FILE', '/content/.config/application_default_credentials.json'))\n"
-        "    _gcloud_adc = Path.home() / '.config' / 'gcloud' / 'application_default_credentials.json'\n"
-        "    _write_private(_vm_adc, _raw)\n"
-        "    if _gcloud_adc != _vm_adc:\n"
-        "        _write_private(_gcloud_adc, _raw)\n"
-        "    print('COLABD_ADC_PROVISIONED_OK')\n"
-        "finally:\n"
-        "    for _cand in _stage_cands:\n"
-        "        try:\n"
-        "            _cand.unlink(missing_ok=True)\n"
-        "        except OSError:\n"
-        "            pass\n"
-    )
-
-
-def _build_remote_install_inline_code(minimal_adc: Dict[str, str]) -> str:
-    """Fallback remote ADC installer (used only when ContentsClient upload is unavailable).
-
-    Always executed with `store_history=False` on a `history=None` runtime so secrets
-    never enter `colab-cli/history/*.jsonl` or IPython `history.sqlite`.
-    """
-    b64_payload = base64.b64encode(json.dumps(minimal_adc).encode("utf-8")).decode("ascii")
-    return (
-        "import base64, os, tempfile\n"
-        "from pathlib import Path\n"
-        "def _write_private(dst: Path, raw: bytes) -> None:\n"
-        "    dst.parent.mkdir(parents=True, exist_ok=True)\n"
-        "    try:\n"
-        "        os.chmod(dst.parent, 0o700)\n"
-        "    except OSError:\n"
-        "        pass\n"
-        "    fd, tmp_name = tempfile.mkstemp(prefix='.adc.', dir=str(dst.parent))\n"
-        "    try:\n"
-        "        os.chmod(tmp_name, 0o600)\n"
-        "        with os.fdopen(fd, 'wb') as fh:\n"
-        "            fh.write(raw)\n"
-        "            fh.flush()\n"
-        "            os.fsync(fh.fileno())\n"
-        "        os.replace(tmp_name, dst)\n"
-        "        os.chmod(dst, 0o600)\n"
-        "    except BaseException:\n"
-        "        try:\n"
-        "            os.unlink(tmp_name)\n"
-        "        except OSError:\n"
-        "            pass\n"
-        "        raise\n"
-        f"_raw = base64.b64decode({b64_payload!r})\n"
-        "_vm_adc = Path(os.environ.get('COLABD_VM_ADC_FILE', '/content/.config/application_default_credentials.json'))\n"
-        "_gcloud_adc = Path.home() / '.config' / 'gcloud' / 'application_default_credentials.json'\n"
-        "_write_private(_vm_adc, _raw)\n"
-        "if _gcloud_adc != _vm_adc:\n"
-        "    _write_private(_gcloud_adc, _raw)\n"
-        "print('COLABD_ADC_PROVISIONED_OK')\n"
-    )
-
-
-def build_remote_rclone_mount_code(
-    mount_point: str = "/content/drive/MyDrive",
-    quota_project_id: str = "",
-) -> str:
-    """Build remote VM script that mounts Google Drive at `mount_point` via `rclone mount`."""
-    qp = _sanitize_quota_project(quota_project_id)
-    return f"""
-import datetime
-import errno
-import io
-import json
-import os
-import platform
-import shutil
-import socket
-import subprocess
-import sys
-import tempfile
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
-import zipfile
-from pathlib import Path
-
-_MOUNT_POINT = Path({mount_point!r})
-_DEFAULT_QUOTA_PROJECT = {qp!r}
-_DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
-_DEFAULT_TOKEN_URI = "https://oauth2.googleapis.com/token"
-_DEFAULT_TOKENINFO_URL = "https://oauth2.googleapis.com/tokeninfo"
-_DEFAULT_DRIVE_API_BASE = "https://www.googleapis.com/drive/v3"
+_REMOTE_RCLONE_MOUNT_BODY = r"""
 _ARCH = platform.machine().lower()
 _RCLONE_ARCH = "arm64" if _ARCH in ("aarch64", "arm64") else "amd64"
-_RCLONE_ZIP_URL = os.environ.get("COLABD_RCLONE_ZIP_URL", f"https://downloads.rclone.org/rclone-current-linux-{{_RCLONE_ARCH}}.zip")
+_RCLONE_ZIP_URL = os.environ.get("COLABD_RCLONE_ZIP_URL", f"https://downloads.rclone.org/rclone-current-linux-{_RCLONE_ARCH}.zip")
 _RCLONE_CFG_DIR = Path(os.environ.get("COLABD_RCLONE_CONFIG_DIR", "/content/.config/rclone"))
 _RCLONE_CACHE_DIR = Path(os.environ.get("COLABD_RCLONE_CACHE_DIR", "/content/.cache/rclone"))
 _FUSE_DEV = Path(os.environ.get("COLABD_FUSE_DEV", "/dev/fuse"))
 _RCLONE_INSTALL_PATH = Path(os.environ.get("COLABD_RCLONE_BIN_TARGET", "/usr/local/bin/rclone"))
-
-def _write_private_text(dst: Path, text: str) -> None:
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(dst.parent, 0o700)
-    except OSError:
-        pass
-    fd, tmp_name = tempfile.mkstemp(prefix=".rc.", dir=str(dst.parent))
-    try:
-        os.chmod(tmp_name, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_name, dst)
-        os.chmod(dst, 0o600)
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
 
 def _is_healthy_mount(mp: Path) -> bool:
     try:
@@ -473,11 +322,7 @@ def _cleanup_stale_mount(mp: Path) -> None:
             stale = True
     if not stale:
         return
-    for cmd in (
-        ["fusermount3", "-uz", str(mp)],
-        ["fusermount", "-uz", str(mp)],
-        ["umount", "-l", str(mp)],
-    ):
+    for cmd in (["fusermount3", "-uz", str(mp)], ["fusermount", "-uz", str(mp)], ["umount", "-l", str(mp)]):
         if shutil.which(cmd[0]):
             subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
     for stale_marker in (_RCLONE_CFG_DIR / "rc_addr", _RCLONE_CFG_DIR / "mount_point"):
@@ -513,9 +358,8 @@ def _ensure_rclone_and_fuse() -> str:
     if existing:
         return existing
 
-    # Prefer official static Linux binary zip (fast, modern VFS, stdlib zipfile only)
     try:
-        req = urllib.request.Request(_RCLONE_ZIP_URL, headers={{"User-Agent": "colabd/0.2"}})
+        req = urllib.request.Request(_RCLONE_ZIP_URL, headers={"User-Agent": "colabd/0.2"})
         with urllib.request.urlopen(req, timeout=60) as resp:
             zbytes = resp.read()
         with zipfile.ZipFile(io.BytesIO(zbytes)) as zf:
@@ -548,125 +392,19 @@ def _ensure_rclone_and_fuse() -> str:
     raise RuntimeError("rclone_install_failed")
 
 def _load_and_refresh_drive_token():
-    cands = []
-    env_adc = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
-    if env_adc:
-        cands.append(Path(os.path.expanduser(env_adc)))
-    vm_adc = os.environ.get("COLABD_VM_ADC_FILE", "/content/.config/application_default_credentials.json").strip()
-    if vm_adc:
-        cands.append(Path(os.path.expanduser(vm_adc)))
-    cands.append(Path.home() / ".config" / "gcloud" / "application_default_credentials.json")
-
-    seen = set()
-    valid_raws = []
-    for cand in cands:
-        key = str(cand)
-        if key in seen:
-            continue
-        seen.add(key)
-        if not cand.is_file():
-            continue
-        try:
-            parsed = json.loads(cand.read_text(encoding="utf-8"))
-            ctype = str(parsed.get("type") or "").strip() if isinstance(parsed, dict) else ""
-            if (
-                isinstance(parsed, dict)
-                and (not ctype or ctype == "authorized_user")
-                and parsed.get("refresh_token")
-                and parsed.get("client_id")
-                and parsed.get("client_secret")
-            ):
-                valid_raws.append(parsed)
-        except Exception:
-            continue
-    if not valid_raws:
-        raise RuntimeError("missing_vm_adc")
-
     saw_quota_err = False
-    last_err = None
-    for raw in valid_raws:
-        client_id = str(raw["client_id"]).strip()
-        client_secret = str(raw["client_secret"]).strip()
-        refresh_token = str(raw["refresh_token"]).strip()
-        quota_project_id = (
-            os.environ.get("COLABD_DRIVE_QUOTA_PROJECT", "").strip()
-            or os.environ.get("GOOGLE_CLOUD_QUOTA_PROJECT", "").strip()
-            or _DEFAULT_QUOTA_PROJECT
-            or str(raw.get("quota_project_id") or "").strip()
-        )
-        token_uri = (
-            os.environ.get("COLABD_TOKEN_URI", "").strip()
-            or str(raw.get("token_uri") or "").strip()
-            or _DEFAULT_TOKEN_URI
-        )
-        form = urllib.parse.urlencode(
-            {{
-                "grant_type": "refresh_token",
-                "client_id": client_id,
-                "client_secret": client_secret,
-                "refresh_token": refresh_token,
-                "scope": _DRIVE_SCOPE,
-            }}
-        ).encode("utf-8")
-        try:
-            req = urllib.request.Request(
-                token_uri,
-                data=form,
-                headers={{"Content-Type": "application/x-www-form-urlencoded"}},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                tok_data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            access_token = str(tok_data.get("access_token") or "").strip()
-            if not access_token:
-                last_err = RuntimeError("empty_access_token")
-                continue
-            granted = set(str(tok_data.get("scope") or "").split())
-            if _DRIVE_SCOPE not in granted:
-                ti_base = (os.environ.get("COLABD_TOKENINFO_URL") or _DEFAULT_TOKENINFO_URL).rstrip("?")
-                qs = urllib.parse.urlencode({{"access_token": access_token}})
-                with urllib.request.urlopen(f"{{ti_base}}?{{qs}}", timeout=10) as ti_resp:
-                    ti = json.loads(ti_resp.read().decode("utf-8", errors="replace"))
-                if _DRIVE_SCOPE not in set(str(ti.get("scope") or "").split()):
-                    last_err = RuntimeError("missing_drive_scope")
-                    continue
-
-            if os.environ.get("COLABD_SKIP_DRIVE_API_PROBE") != "1":
-                drv_base = (os.environ.get("COLABD_DRIVE_API_BASE") or _DEFAULT_DRIVE_API_BASE).rstrip("/")
-                probe_hdrs = {{"Authorization": f"Bearer {{access_token}}", "User-Agent": "colabd/0.2"}}
-                if quota_project_id:
-                    probe_hdrs["X-Goog-User-Project"] = quota_project_id
-                try:
-                    with urllib.request.urlopen(urllib.request.Request(f"{{drv_base}}/about?fields=user", headers=probe_hdrs), timeout=10) as _pr:
-                        pass
-                except urllib.error.HTTPError as exc:
-                    err_txt = ""
-                    try:
-                        err_txt = exc.read().decode("utf-8", errors="replace").lower()
-                    except Exception:
-                        pass
-                    if exc.code == 403 and any(
-                        m in err_txt for m in ("quota project", "has not been used in project", "accessnotconfigured", "service_disabled", "x-goog-user-project")
-                    ):
-                        saw_quota_err = True
-                        last_err = RuntimeError("quota_project_required")
-                        continue
-                    last_err = RuntimeError(f"drive_api_http_{{exc.code}}")
-                    continue
-
-            expires_in = int(tok_data.get("expires_in") or 3500)
+    last_st = "missing_vm_adc"
+    for cand in _colabd_iter_vm_adc_candidates():
+        st, info = _colabd_refresh_adc_file(cand)
+        if st == "ok" and info is not None:
+            client_id, client_secret, refresh_token, access_token, expires_in, quota_project_id = info
             expiry_dt = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=max(60, expires_in - 60))
-            expiry_str = expiry_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-            return client_id, client_secret, refresh_token, access_token, expiry_str, quota_project_id
-        except Exception as exc:
-            last_err = exc
-            continue
-
-    if saw_quota_err:
-        raise RuntimeError("quota_project_required")
-    if last_err is not None:
-        raise last_err
-    raise RuntimeError("missing_vm_adc")
+            return client_id, client_secret, refresh_token, access_token, expiry_dt.strftime("%Y-%m-%dT%H:%M:%SZ"), quota_project_id
+        if st == "quota_project_required":
+            saw_quota_err = True
+        if st != "missing":
+            last_st = st
+    raise RuntimeError("quota_project_required" if saw_quota_err else last_st)
 
 def _colabd_mount_drive():
     if _is_healthy_mount(_MOUNT_POINT):
@@ -677,13 +415,12 @@ def _colabd_mount_drive():
     rclone_bin = _ensure_rclone_and_fuse()
     client_id, client_secret, refresh_token, access_token, expiry_str, quota_project_id = _load_and_refresh_drive_token()
 
-    _RCLONE_CFG_DIR.mkdir(parents=True, exist_ok=True)
-    _RCLONE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(_RCLONE_CFG_DIR, 0o700)
-        os.chmod(_RCLONE_CACHE_DIR, 0o700)
-    except OSError:
-        pass
+    for d in (_RCLONE_CFG_DIR, _RCLONE_CACHE_DIR):
+        d.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(d, 0o700)
+        except OSError:
+            pass
 
     rclone_conf = _RCLONE_CFG_DIR / "rclone.conf"
     rclone_log = _RCLONE_CFG_DIR / "rclone.log"
@@ -692,73 +429,44 @@ def _colabd_mount_drive():
     mp_marker_file = _RCLONE_CFG_DIR / "mount_point"
 
     token_blob = json.dumps(
-        {{
-            "access_token": access_token,
-            "token_type": "Bearer",
-            "refresh_token": refresh_token,
-            "expiry": expiry_str,
-        }},
+        {"access_token": access_token, "token_type": "Bearer", "refresh_token": refresh_token, "expiry": expiry_str},
         separators=(",", ":"),
     )
     conf_text = (
-        "[colabd_gdrive]\\n"
-        "type = drive\\n"
-        "scope = drive\\n"
-        f"client_id = {{client_id}}\\n"
-        f"client_secret = {{client_secret}}\\n"
-        f"token = {{token_blob}}\\n"
+        "[colabd_gdrive]\n"
+        "type = drive\n"
+        "scope = drive\n"
+        f"client_id = {client_id}\n"
+        f"client_secret = {client_secret}\n"
+        f"token = {token_blob}\n"
     )
-    _write_private_text(rclone_conf, conf_text)
+    _colabd_write_private(rclone_conf, conf_text, prefix=".rc.")
 
     created_mp = False
     if not _MOUNT_POINT.exists():
         _MOUNT_POINT.mkdir(parents=True, exist_ok=True)
         created_mp = True
 
-    rc_port = _pick_free_port(5572)
-    rc_addr = f"127.0.0.1:{{rc_port}}"
-
+    rc_addr = f"127.0.0.1:{_pick_free_port(5572)}"
     cmd = [
-        rclone_bin,
-        "mount",
-        "colabd_gdrive:",
-        str(_MOUNT_POINT),
-        "--config",
-        str(rclone_conf),
-        "--cache-dir",
-        str(_RCLONE_CACHE_DIR),
-        "--vfs-cache-mode",
-        "writes",
-        "--vfs-cache-max-size",
-        "10G",
-        "--vfs-cache-max-age",
-        "10m",
-        "--vfs-write-back",
-        "5s",
-        "--vfs-read-chunk-size",
-        "64M",
-        "--vfs-read-chunk-size-limit",
-        "512M",
-        "--buffer-size",
-        "64M",
-        "--dir-cache-time",
-        "30s",
-        "--poll-interval",
-        "5s",
-        "--rc",
-        "--rc-addr",
-        rc_addr,
-        "--rc-no-auth",
-        "--log-file",
-        str(rclone_log),
-        "--log-level",
-        "NOTICE",
-        "--daemon-wait",
-        "45s",
-        "--daemon",
+        rclone_bin, "mount", "colabd_gdrive:", str(_MOUNT_POINT),
+        "--config", str(rclone_conf),
+        "--cache-dir", str(_RCLONE_CACHE_DIR),
+        "--vfs-cache-mode", "writes",
+        "--vfs-cache-max-size", "10G",
+        "--vfs-cache-max-age", "10m",
+        "--vfs-write-back", "5s",
+        "--vfs-read-chunk-size", "64M",
+        "--vfs-read-chunk-size-limit", "512M",
+        "--buffer-size", "64M",
+        "--dir-cache-time", "30s",
+        "--poll-interval", "5s",
+        "--rc", "--rc-addr", rc_addr, "--rc-no-auth",
+        "--log-file", str(rclone_log), "--log-level", "NOTICE",
+        "--daemon-wait", "45s", "--daemon",
     ]
     if quota_project_id:
-        cmd.extend(["--header", f"X-Goog-User-Project: {{quota_project_id}}"])
+        cmd.extend(["--header", f"X-Goog-User-Project: {quota_project_id}"])
     if sys.platform.startswith("linux") and _MOUNT_POINT.exists() and not os.path.ismount(str(_MOUNT_POINT)):
         try:
             if any(_MOUNT_POINT.iterdir()):
@@ -766,10 +474,8 @@ def _colabd_mount_drive():
         except OSError:
             pass
 
-    # NEVER pass stdout=subprocess.PIPE with `rclone --daemon`! Any inherited pipe FD held by
-    # the forked daemon child causes subprocess.run().communicate() to block until timeout and
-    # risks SIGPIPE on ephemeral kernel shutdown. Always redirect to a regular 0600 log file!
-    _write_private_text(rclone_start_log, "")
+    # Redirect to regular 0600 file (never subprocess.PIPE) so daemonized rclone never blocks communicate().
+    _colabd_write_private(rclone_start_log, "", prefix=".rc.")
     with open(rclone_start_log, "w", encoding="utf-8") as start_fh:
         res = subprocess.run(
             cmd,
@@ -787,24 +493,23 @@ def _colabd_mount_drive():
                 _MOUNT_POINT.rmdir()
             except OSError:
                 pass
-        start_txt = ""
-        try:
-            start_txt = rclone_start_log.read_text(encoding="utf-8", errors="replace").strip()
-        except OSError:
-            pass
-        err_out = start_txt.splitlines()[-3:] if start_txt else []
-        if not err_out and rclone_log.is_file():
-            try:
-                err_out = rclone_log.read_text(encoding="utf-8", errors="replace").strip().splitlines()[-3:]
-            except OSError:
-                pass
+        err_out = []
+        for lf in (rclone_start_log, rclone_log):
+            if lf.is_file():
+                try:
+                    lines = lf.read_text(encoding="utf-8", errors="replace").strip().splitlines()
+                    if lines:
+                        err_out = lines[-3:]
+                        break
+                except OSError:
+                    pass
         raise RuntimeError("rclone_mount_rc=" + str(res.returncode) + " " + " | ".join(err_out))
 
     deadline = time.time() + 30.0
     while time.time() < deadline:
         if _is_healthy_mount(_MOUNT_POINT):
-            _write_private_text(rc_addr_file, rc_addr + "\\n")
-            _write_private_text(mp_marker_file, str(_MOUNT_POINT) + "\\n")
+            _colabd_write_private(rc_addr_file, rc_addr + "\n", prefix=".rc.")
+            _colabd_write_private(mp_marker_file, str(_MOUNT_POINT) + "\n", prefix=".rc.")
             print("COLABD_RCLONE_MOUNT_OK mounted")
             return
         time.sleep(0.5)
@@ -825,19 +530,110 @@ def _colabd_mount_drive():
 try:
     _colabd_mount_drive()
 except Exception as _exc:
-    print(f"COLABD_RCLONE_MOUNT_FAIL {{_exc}}")
+    print(f"COLABD_RCLONE_MOUNT_FAIL {_exc}")
 """
+
+
+def _sanitize_quota_project(quota_project_id: Any) -> str:
+    return str(quota_project_id or "").replace("\r", "").replace("\n", "").strip()
+
+
+def build_remote_check_code(quota_project_id: str = "") -> str:
+    """Build remote VM script verifying real full Drive scope & Drive API access."""
+    qp = _sanitize_quota_project(quota_project_id)
+    header = (
+        "import json, os, shutil, subprocess, sys, urllib.error, urllib.parse, urllib.request\n"
+        "from pathlib import Path\n"
+        f"_DEFAULT_QUOTA_PROJECT = {qp!r}\n"
+    )
+    return header + _REMOTE_DRIVE_OAUTH_SNIPPET + _REMOTE_CHECK_BODY
+
+
+REMOTE_CHECK_CODE = build_remote_check_code()
+
+REMOTE_AUTH_CODE = (
+    "import os\n"
+    "os.environ['USE_AUTH_EPHEM'] = '0'\n"
+    "from google.colab import auth\n"
+    "auth.authenticate_user()\n"
+)
+
+
+def _build_remote_install_adc_code(loader_lines: str, cleanup_lines: str = "") -> str:
+    body = (
+        "import base64, json, os, tempfile\n"
+        "from pathlib import Path\n"
+        + _REMOTE_WRITE_PRIVATE_SNIPPET
+        + "try:\n"
+        + loader_lines
+        + "    _vm_adc = Path(os.environ.get('COLABD_VM_ADC_FILE', '/content/.config/application_default_credentials.json'))\n"
+        + "    _gcloud_adc = Path.home() / '.config' / 'gcloud' / 'application_default_credentials.json'\n"
+        + "    _colabd_write_private(_vm_adc, _raw, prefix='.adc.')\n"
+        + "    if _gcloud_adc != _vm_adc:\n"
+        + "        _colabd_write_private(_gcloud_adc, _raw, prefix='.adc.')\n"
+        + "    print('COLABD_ADC_PROVISIONED_OK')\n"
+        + "finally:\n"
+        + (cleanup_lines or "    pass\n")
+    )
+    return body
+
+
+def _build_remote_install_from_stage_code(stage_abs_path: str, stage_rel_path: str = "") -> str:
+    cands_init = f"    _stage_cands = [Path({stage_abs_path!r})]\n"
+    if stage_rel_path:
+        cands_init += f"    _stage_cands.append(Path.cwd() / {stage_rel_path!r})\n"
+    loader = (
+        cands_init
+        + "    _stage = next((p for p in _stage_cands if p.is_file()), _stage_cands[0])\n"
+        + "    _raw = _stage.read_bytes()\n"
+        + "    _parsed = json.loads(_raw.decode('utf-8'))\n"
+        + "    assert isinstance(_parsed, dict) and _parsed.get('refresh_token')\n"
+    )
+    cleanup = (
+        "    for _cand in locals().get('_stage_cands', ()):\n"
+        "        try:\n"
+        "            _cand.unlink(missing_ok=True)\n"
+        "        except OSError:\n"
+        "            pass\n"
+    )
+    return _build_remote_install_adc_code(loader, cleanup)
+
+
+def _build_remote_install_inline_code(minimal_adc: Dict[str, str]) -> str:
+    b64_payload = base64.b64encode(json.dumps(minimal_adc).encode("utf-8")).decode("ascii")
+    return _build_remote_install_adc_code(f"    _raw = base64.b64decode({b64_payload!r})\n")
+
+
+def build_remote_rclone_mount_code(
+    mount_point: str = "/content/drive/MyDrive",
+    quota_project_id: str = "",
+) -> str:
+    """Build remote VM script that mounts Google Drive at `mount_point` via `rclone mount`."""
+    qp = _sanitize_quota_project(quota_project_id)
+    header = (
+        "import datetime, errno, io, json, os, platform, shutil, socket, subprocess, sys, "
+        "tempfile, time, urllib.error, urllib.parse, urllib.request, zipfile\n"
+        "from pathlib import Path\n"
+        f"_MOUNT_POINT = Path({mount_point!r})\n"
+        f"_DEFAULT_QUOTA_PROJECT = {qp!r}\n"
+    )
+    return header + _REMOTE_WRITE_PRIVATE_SNIPPET + _REMOTE_DRIVE_OAUTH_SNIPPET + _REMOTE_RCLONE_MOUNT_BODY
+
+
+# ------------------------------------------------------------------------------
+# Host-side Jupyter stdin/output hook & runtime helpers
+# ------------------------------------------------------------------------------
 
 
 def extract_prompt_and_url(msg: Dict[str, Any]) -> Tuple[str, bool, Optional[str]]:
     """Extract clean prompt text, password flag, and first HTTPS URL from a Jupyter input_request."""
     content = msg.get("content") if isinstance(msg, dict) else None
-    if not isinstance(content, dict):
-        prompt_text = str(msg or "")
-        is_password = False
-    else:
+    if isinstance(content, dict):
         prompt_text = str(content.get("prompt") or "")
         is_password = bool(content.get("password", False))
+    else:
+        prompt_text = str(msg or "")
+        is_password = False
 
     match = OAUTH_URL_RE.search(prompt_text)
     url = match.group(0).rstrip(".,);") if match else None
@@ -845,39 +641,18 @@ def extract_prompt_and_url(msg: Dict[str, Any]) -> Tuple[str, bool, Optional[str
 
 
 def _read_user_line(prompt_label: str, is_password: bool = False) -> str:
-    """Read a line from the interactive terminal (/dev/tty), falling back to sys.stdin."""
     if is_password and sys.stdin.isatty():
         return getpass.getpass(prompt_label)
-
-    sys.stdout.write(prompt_label)
-    sys.stdout.flush()
-    if os.environ.get("COLABD_VM_AUTH_USE_STDIN") != "1":
-        try:
-            with open("/dev/tty", "r", encoding="utf-8", errors="replace") as tty:
-                line = tty.readline()
-                if line == "":
-                    raise EOFError("EOF on /dev/tty")
-                return line.rstrip("\r\n")
-        except (FileNotFoundError, OSError):
-            pass
-
-    line = sys.stdin.readline()
-    if line == "":
-        raise EOFError("EOF on stdin")
-    return line.rstrip("\r\n")
+    return account_store.read_tty_or_stdin_line(
+        prompt_label,
+        prompt_stream=sys.stdout,
+        use_stdin_env="COLABD_VM_AUTH_USE_STDIN",
+        strip_whitespace=False,
+    )
 
 
 def _try_open_browser(url: str) -> bool:
-    if os.environ.get("COLABD_NO_OPEN_BROWSER") == "1":
-        return False
-    if os.environ.get("BROWSER") == "/usr/bin/false":
-        return False
-    try:
-        from colab_cli.utils import open_url_in_browser  # type: ignore
-
-        return bool(open_url_in_browser(url))
-    except Exception:
-        return False
+    return account_store._try_open_oauth_browser(url)
 
 
 def make_stdin_hook(
@@ -928,8 +703,6 @@ def make_stdin_hook(
             raw_val = ""
 
         value = raw_val.strip() if url else raw_val
-
-        # Only send reply if kernel hasn't already finished or queued another stdin request
         stdin_ready = getattr(wsclient, "stdin_channel", None)
         shell_ready = getattr(wsclient, "shell_channel", None)
         if stdin_ready is not None and shell_ready is not None:
@@ -960,7 +733,6 @@ def execute_kernel_interactive(
     """Run code via `kernel_client.execute_interactive` with proper stdin_hook & live output."""
     kc = runtime.kernel_client
     wsclient = kc._manager.client
-
     stdout_chunks: List[str] = []
     errors: List[str] = []
     flags: Dict[str, Any] = {}
@@ -973,40 +745,29 @@ def execute_kernel_interactive(
             text = str(content.get("text") or "")
             if name == "stdout":
                 stdout_chunks.append(text)
-                if not quiet_stdout:
-                    sys.stdout.write(text)
-                    sys.stdout.flush()
-            else:
-                if not quiet_stdout:
-                    sys.stderr.write(text)
-                    sys.stderr.flush()
+            if not quiet_stdout:
+                out = sys.stdout if name == "stdout" else sys.stderr
+                out.write(text)
+                out.flush()
         elif mtype == "error":
-            ename = content.get("ename", "Error")
-            evalue = content.get("evalue", "")
             tb = content.get("traceback") or []
-            err_txt = "".join(tb) if tb else f"{ename}: {evalue}"
+            err_txt = "".join(tb) if tb else f"{content.get('ename', 'Error')}: {content.get('evalue', '')}"
             errors.append(err_txt)
             if not quiet_stdout:
                 sys.stderr.write(err_txt + "\n")
                 sys.stderr.flush()
 
-    stdin_hook = (
-        make_stdin_hook(
-            wsclient,
-            kernel_client=kc,
-            input_reader=input_reader,
-            browser_opener=browser_opener,
-            state_flags=flags,
-        )
-        if allow_stdin
-        else None
-    )
-
     exec_kwargs: Dict[str, Any] = {
         "allow_stdin": allow_stdin,
         "timeout": timeout,
         "output_hook": on_output,
-        "stdin_hook": stdin_hook,
+        "stdin_hook": (
+            make_stdin_hook(
+                wsclient, kernel_client=kc, input_reader=input_reader, browser_opener=browser_opener, state_flags=flags
+            )
+            if allow_stdin
+            else None
+        ),
     }
     if not store_history:
         try:
@@ -1022,9 +783,7 @@ def execute_kernel_interactive(
     reply_content = (reply or {}).get("content") or {}
     status = reply_content.get("status", "ok")
     if status == "error" and not errors:
-        ename = reply_content.get("ename", "Error")
-        evalue = reply_content.get("evalue", "Unknown error")
-        errors.append(f"{ename}: {evalue}")
+        errors.append(f"{reply_content.get('ename', 'Error')}: {reply_content.get('evalue', 'Unknown error')}")
 
     ok = (status == "ok") and not errors and not flags.get("cancelled")
     return ok, "".join(stdout_chunks), errors, flags
@@ -1039,13 +798,11 @@ def _open_runtime(config_path: Optional[str], auth_mode: str, session_name: Opti
     state.auth_provider = AuthProvider.ADC if auth_mode == "adc" else AuthProvider.OAUTH2
     resolved_name = state.resolve_session(session_name)
     sess = state.get_session(resolved_name)
-    # Never attach state.history here so credential operations cannot leak into unredacted history/*.jsonl!
     runtime = ColabRuntime(sess.url, sess.token, session_name=sess.name, history=None)
     return runtime, sess, resolved_name
 
 
 def _stop_runtime_cleanly(runtime: Any) -> None:
-    """Close ephemeral kernel client AND shut down its remote Jupyter kernel so none leak."""
     try:
         runtime.stop(shutdown_kernel=True)
     except TypeError:
@@ -1089,10 +846,7 @@ def build_local_minimal_drive_adc(
     colab_config_dir: Optional[str] = None,
     adc_file: str = "",
 ) -> Tuple[Optional[Dict[str, str]], int, str]:
-    """Load local credentials, strip downgraded fields, and pre-verify full Drive scope & API access.
-
-    Returns `(minimal_adc_or_None, exit_code, detail_message)`.
-    """
+    """Load local credentials, strip downgraded fields, and pre-verify full Drive scope & API access."""
     cfg_dir = colab_config_dir or os.environ.get("COLAB_CLI_CONFIG_DIR", "~/.config/colab-cli")
     minimal = account_store.load_active_minimal_adc(auth_mode, cfg_dir, adc_file=adc_file)
     if not minimal:
@@ -1101,7 +855,6 @@ def build_local_minimal_drive_adc(
             EXIT_LOCAL_CREDS_UNAVAILABLE,
             "未找到可用的本地 authorized_user 凭证 (需含 client_id / client_secret / refresh_token)",
         )
-
     status, _tok, _exp, detail = account_store.verify_minimal_adc_drive_ready(minimal)
     if status == "ok":
         return minimal, EXIT_OK, "ok"
@@ -1118,13 +871,7 @@ def provision_adc_to_vm(
     minimal_adc: Dict[str, str],
     contents_client: Any = None,
 ) -> Tuple[bool, str]:
-    """Silently provision minimal authorized_user ADC credentials to the remote VM.
-
-    Primary delivery uses Jupyter's Contents API (`ContentsClient.upload`) to a randomized
-    staging file followed by a secret-free `store_history=False` install snippet that sets
-    0600 permissions and deletes the staging file, ensuring ZERO secret bytes enter
-    `colab-cli/history/*.jsonl` or IPython `history.sqlite`.
-    """
+    """Silently provision minimal authorized_user ADC credentials to the remote VM."""
     uploaded_via_contents = False
     stage_name = f".colabd_adc_stage_{secrets.token_hex(12)}.json"
     stage_rel = f"content/{stage_name}"
@@ -1156,24 +903,18 @@ def provision_adc_to_vm(
             except OSError:
                 pass
 
-    if uploaded_via_contents:
-        code = _build_remote_install_from_stage_code(stage_abs, stage_rel)
-    else:
-        code = _build_remote_install_inline_code(minimal_adc)
-
+    code = (
+        _build_remote_install_from_stage_code(stage_abs, stage_rel)
+        if uploaded_via_contents
+        else _build_remote_install_inline_code(minimal_adc)
+    )
     installed_ok = False
     try:
         ok, out_txt, errors, _flags = execute_kernel_interactive(
-            runtime,
-            code,
-            allow_stdin=False,
-            timeout=30.0,
-            quiet_stdout=True,
-            store_history=False,
+            runtime, code, allow_stdin=False, timeout=30.0, quiet_stdout=True, store_history=False
         )
         installed_ok = bool(ok and "COLABD_ADC_PROVISIONED_OK" in out_txt)
     finally:
-        # Ensure plaintext refresh_token staging file is NEVER left behind on the VM if remote install failed!
         if uploaded_via_contents and not installed_ok and client is not None and hasattr(client, "rm"):
             try:
                 client.rm(stage_rel)
@@ -1181,12 +922,10 @@ def provision_adc_to_vm(
                 pass
 
     if not installed_ok:
-        err_msg = errors[-1].splitlines()[-1] if errors else "远端写入 ADC 凭证文件失败"
-        return False, err_msg
+        return False, (errors[-1].splitlines()[-1] if errors else "远端写入 ADC 凭证文件失败")
 
     vm_status = _check_vm_drive_auth_status(
-        runtime,
-        quota_project_id=_sanitize_quota_project(minimal_adc.get("quota_project_id")) or None,
+        runtime, quota_project_id=_sanitize_quota_project(minimal_adc.get("quota_project_id")) or None
     )
     if vm_status == "quota_project_required":
         return False, "远端 ADC 已写入，但 drive.googleapis.com 返回 HTTP 403 需要有效的 GCP Quota Project (DRIVE_QUOTA_PROJECT)"
@@ -1206,9 +945,7 @@ def _try_silent_provision(
     if rc != EXIT_OK or minimal is None:
         return rc, detail
     ok, method_or_err = provision_adc_to_vm(runtime, sess, minimal, contents_client=contents_client)
-    if not ok:
-        return EXIT_ERROR, method_or_err
-    return EXIT_OK, method_or_err
+    return (EXIT_OK, method_or_err) if ok else (EXIT_ERROR, method_or_err)
 
 
 def cmd_check(args: argparse.Namespace) -> int:
@@ -1274,27 +1011,16 @@ def cmd_auth(args: argparse.Namespace) -> int:
                     "         如需开新机云盘免验证，请将自建 Desktop OAuth 客户端 JSON 放至 ~/.colab-cli-oauth-config.json 后执行 'colabd auth refresh'。",
                     file=sys.stderr,
                 )
-                if args.no_interactive:
-                    return rc
             elif rc == EXIT_DRIVE_QUOTA_PROJECT_REQUIRED:
-                print(
-                    f"[colabd] 提示: {detail}",
-                    file=sys.stderr,
-                )
-                if args.no_interactive:
-                    return rc
+                print(f"[colabd] 提示: {detail}", file=sys.stderr)
             elif args.no_interactive:
                 print(f"[colabd] 静默注入失败: {detail}", file=sys.stderr)
+            if args.no_interactive:
                 return rc
 
         print(f"[colabd] 正在为远端实例 '{name}' 启动交互式 Google / Drive 授权回调...")
         ok, _out, errors, flags = execute_kernel_interactive(
-            runtime,
-            REMOTE_AUTH_CODE,
-            allow_stdin=True,
-            timeout=args.timeout,
-            quiet_stdout=False,
-            store_history=False,
+            runtime, REMOTE_AUTH_CODE, allow_stdin=True, timeout=args.timeout, quiet_stdout=False, store_history=False
         )
         if flags.get("cancelled"):
             return 130
@@ -1328,7 +1054,6 @@ def cmd_mount_drive(args: argparse.Namespace) -> int:
     runtime, sess, name = _open_runtime(args.config, args.auth, args.session)
     try:
         local_qp = _resolve_local_quota_project()
-        # Ensure VM has verified full-Drive credentials first (silently from local single login!)
         vm_has_auth = False
         try:
             vm_has_auth = _check_vm_has_drive_auth(runtime, quota_project_id=local_qp)
@@ -1341,17 +1066,9 @@ def cmd_mount_drive(args: argparse.Namespace) -> int:
                 print(f"[colabd] 无法静默准备远端 Drive 凭证 ({detail})", file=sys.stderr)
                 return rc
 
-        mount_code = build_remote_rclone_mount_code(
-            mount_point=args.mount_point,
-            quota_project_id=local_qp,
-        )
+        mount_code = build_remote_rclone_mount_code(mount_point=args.mount_point, quota_project_id=local_qp)
         ok, out_txt, errors, _flags = execute_kernel_interactive(
-            runtime,
-            mount_code,
-            allow_stdin=False,
-            timeout=args.timeout,
-            quiet_stdout=True,
-            store_history=False,
+            runtime, mount_code, allow_stdin=False, timeout=args.timeout, quiet_stdout=True, store_history=False
         )
         if ok and "COLABD_RCLONE_MOUNT_OK" in out_txt:
             if not args.quiet:
@@ -1359,16 +1076,11 @@ def cmd_mount_drive(args: argparse.Namespace) -> int:
                 print(f"[colabd] 远端实例 '{name}' Google Drive ({args.mount_point}) {tag}！")
             return EXIT_OK
 
-        fail_line = ""
-        for line in out_txt.splitlines():
-            if "COLABD_RCLONE_MOUNT_FAIL" in line:
-                fail_line = line.strip()
+        fail_line = next((ln.strip() for ln in out_txt.splitlines() if "COLABD_RCLONE_MOUNT_FAIL" in ln), "")
         if not fail_line and errors:
             fail_line = errors[-1].splitlines()[-1]
         print(f"[colabd] 远端 rclone 挂载 Google Drive 失败: {fail_line or '未知错误'}", file=sys.stderr)
-        if "quota_project_required" in fail_line:
-            return EXIT_DRIVE_QUOTA_PROJECT_REQUIRED
-        return EXIT_ERROR
+        return EXIT_DRIVE_QUOTA_PROJECT_REQUIRED if "quota_project_required" in fail_line else EXIT_ERROR
     finally:
         _stop_runtime_cleanly(runtime)
 
